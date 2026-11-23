@@ -10,6 +10,7 @@
     ./h3 ui                         SSH 端口转发，本机打开 ComfyUI 网页界面
     ./h3 status | logs | restart | shell
     ./h3 down                       关机，停止扣 CU（用完一定要执行）
+    ./h3 drive on | off | status    云盘备份：打开后每张图再存一份到「我的云端硬盘/h3-outputs」（第一次要在浏览器授权）
 
 给 agent / 脚本调用（任何 agent 都适用）：
   一次性用法（推荐，无论成功失败最后都会关机）：
@@ -17,6 +18,7 @@
   --json（gen / edit）：stdout 只输出 JSON Lines，进度信息都走 stderr。
     {"event": "image", "ok": true, "index": 1, "path": "/abs/x.png", "meta": "/abs/x.json",
      "seed": 1, "width": 2048, "height": 2048, "seconds": 30.5, "prompt": "..."}
+       （云盘备份开着时还有 "backup": "h3-outputs/x.png"（「我的云端硬盘」下的路径），备份失败则是 "backup_error"）
     {"event": "image", "ok": false, "index": 2, "error": "..."}
     {"event": "done", "total": 2, "ok": 1, "failed": 1, "out_dir": "/abs/DIR", "minutes": 0.6, "vm_running": true}
     {"event": "error", "error": "..."}    还没开始生成就失败了（例如没有会话）
@@ -34,6 +36,8 @@
     - 和 VM 的连接偶尔会断（Connection was lost）：up 会在同一台 VM 上自动重装（最多 3 次）；gen / edit 会报错退出，
       VM 仍在扣 CU，按需重跑或 down
     - 需要能访问 Google（oauth2.googleapis.com、colab.research.google.com），在网络受限的沙箱里会卡住
+    - 云盘备份由用户自己用 h3 drive on / off 开关，agent 不要改这个设置。开着时 gen / edit 会自动把每张图和 .json
+      再传一份到云盘，不用加任何参数；备份失败只记在 "backup_error" 里，不影响退出码（图已经下载到本地）
 """
 
 from __future__ import annotations
@@ -47,6 +51,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -332,6 +337,81 @@ def _allocate(a) -> str:
             f"[?] 要去 Colab 网页「运行时 → 管理会话」里关。", 130)
 
 
+# ------------------------------------------------------------------ Google Drive backup (h3 drive on)
+
+# Mounting Drive on the VM needs a browser click on every new VM, so backups go through rclone instead: the user
+# authorizes rclone once on this machine (scope drive.file: it only sees files it created), h3 uploads that rclone
+# config to the VM, and generate.py copies each image to Drive. Measured 2026-11-23, see README.
+DRIVE_SETTINGS = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser() / "h3" / "drive.json"
+DRIVE_REMOTE = "h3drive"
+DRIVE_FOLDER = "h3-outputs"
+VM_RCLONE_CONF = "/content/h3_rclone.conf"
+
+
+def drive_settings() -> dict:
+    try:
+        return json.loads(DRIVE_SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_drive_settings(settings: dict):
+    DRIVE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    DRIVE_SETTINGS.write_text(json.dumps(settings, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def _drive_folder(s: str) -> str:
+    parts = [p for p in s.strip().strip("/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise argparse.ArgumentTypeError(f"云盘文件夹名不对：{s!r}（是「我的云端硬盘」下的相对路径，如 h3-outputs）")
+    return "/".join(parts)
+
+
+def _rclone(*args: str, timeout: float = 120) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["rclone", *args], text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(["rclone", *args], 1, "", f"rclone {args[0]} 超时（{timeout:.0f} 秒）")
+
+
+def drive_status_line(settings: dict | None = None) -> str:
+    s = drive_settings() if settings is None else settings
+    if s.get("enabled"):
+        return f"☁  云盘备份：开，出的图会再存一份到「我的云端硬盘/{s.get('folder', DRIVE_FOLDER)}」"
+    return f"云盘备份：关（打开：{PROG} drive on）"
+
+
+def _prepare_drive(session: str) -> dict | None:
+    """If backup is on, put this machine's rclone config for the remote on the VM; None = no backup this run."""
+    s = drive_settings()
+    if not s.get("enabled"):
+        return None
+    remote, folder = s.get("remote", DRIVE_REMOTE), s.get("folder", DRIVE_FOLDER)
+    skip = "这次不备份到云盘（本地下载不受影响）"
+    if not shutil.which("rclone"):
+        print(f"⚠️  云盘备份开着，但找不到 rclone（brew install rclone），{skip}")
+        return None
+    r = _rclone("config", "dump")
+    try:
+        section = json.loads(r.stdout).get(remote) if r.returncode == 0 else None
+    except ValueError:
+        section = None
+    if not section:
+        print(f"⚠️  rclone 里没有 {remote}（运行 `{PROG} drive on` 重新授权），{skip}")
+        return None
+    ini = f"[{remote}]\n" + "".join(f"{k} = {v}\n" for k, v in section.items())
+    # Upload a 0600 temp file: `colab exec` would log the token in its local history, `colab upload` logs only paths.
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "rclone.conf")
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            f.write(ini)
+        r = colab("upload", "-s", session, path, VM_RCLONE_CONF, capture=True, check=False)
+    if r.returncode != 0:
+        print(f"⚠️  没能把云盘配置传到 VM：{(r.stdout + r.stderr).strip()}，{skip}")
+        return None
+    return {"remote": remote, "folder": folder, "config": VM_RCLONE_CONF}
+
+
 # ------------------------------------------------------------------ commands
 
 def cmd_up(a):
@@ -360,6 +440,7 @@ def cmd_up(a):
                   flush=True)
     print(f"\n✅ 就绪：{done.get('gpu')} {done.get('vram_gib')} GiB，DiT={done.get('dit')}，"
           f"提示词扩写={'开' if done.get('enhancer') else '关'}，用时 {done.get('minutes')} 分钟")
+    print(drive_status_line())
     print(f"下一步：{PROG} gen \"your detailed English prompt\"    用完：{PROG} down")
     colab("usage", check=False)
 
@@ -393,6 +474,7 @@ def _run_jobs(a, jobs: list[dict], tag: str):
     out_dir.mkdir(parents=True, exist_ok=True)
     pool = ThreadPoolExecutor(max_workers=2)
     futures, failures, lock = [], 0, threading.Lock()
+    backed_up = [0]  # images the VM also uploaded to Drive
     run_stamp = time.strftime("%Y%m%d-%H%M%S")
 
     def fail(index: int, error: str):
@@ -415,7 +497,8 @@ def _run_jobs(a, jobs: list[dict], tag: str):
         meta.write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"  ⬇ {local}")
         emit({"event": "image", "ok": True, "index": result["index"], "path": str(local.resolve()),
-              "meta": str(meta.resolve()), **{k: result.get(k) for k in ("seed", "width", "height", "seconds", "prompt")}})
+              "meta": str(meta.resolve()), **{k: result.get(k) for k in ("seed", "width", "height", "seconds", "prompt")},
+              **{k: result[k] for k in ("backup", "backup_error") if k in result}})
 
     def on_result(result: dict):
         if "error" in result:
@@ -427,11 +510,21 @@ def _run_jobs(a, jobs: list[dict], tag: str):
         if result.get("enhanced"):
             p = result["prompt"]
             print(f"    扩写后：{p[:300]}{'…' if len(p) > 300 else ''}")
+        if result.get("backup"):
+            with lock:
+                backed_up[0] += 1
+            print(f"    ☁ 已备份到云盘：我的云端硬盘/{result['backup']}")
+        elif result.get("backup_error"):
+            print(f"    ⚠️ 备份到云盘失败（本地照常下载）：{result['backup_error']}")
         futures.append(pool.submit(download, result))
 
+    drive = _prepare_drive(a.session)
+    if drive:
+        print(f"☁  云盘备份：开（我的云端硬盘/{drive['folder']}）")
     t0 = time.time()
     try:
-        remote_exec(a.session, build_code("generate.py", H3_JOBS=jobs), on_result=on_result)
+        remote_exec(a.session, build_code("generate.py", H3_JOBS=jobs, H3_RUN={"tag": tag, "stamp": run_stamp},
+                                          H3_DRIVE=drive), on_result=on_result)
         for f in futures:
             f.result()
     finally:
@@ -442,8 +535,11 @@ def _run_jobs(a, jobs: list[dict], tag: str):
     ok = len(jobs) - failures
     minutes = (time.time() - t0) / 60
     print(f"\n完成 {ok}/{len(jobs)} 张，总用时 {minutes:.1f} 分钟，保存在 {out_dir}/")
+    if drive:
+        print(f"云盘备份 {backed_up[0]} 张，在「我的云端硬盘/{drive['folder']}」")
     emit({"event": "done", "total": len(jobs), "ok": ok, "failed": failures, "out_dir": str(out_dir.resolve()),
-          "minutes": round(minutes, 1), "vm_running": not a.down})
+          "minutes": round(minutes, 1), "vm_running": not a.down,
+          **({"backed_up": backed_up[0]} if drive else {})})
     if not a.down:
         print(f"VM 还开着、还在扣 CU。用完记得：{PROG} down")
     if failures:
@@ -521,6 +617,7 @@ def cmd_status(a):
             "    print('ComfyUI 没有响应：', e)\n"
             "print('H3_DONE {}')\n")
     remote_exec(a.session, code)
+    print(drive_status_line())
     colab("usage", check=False)
 
 
@@ -566,6 +663,34 @@ def cmd_down(a):
         print(f"关机未确认（第 {attempt + 1} 次）：{out}")
         time.sleep(5)
     die(f"关机可能没成功！用 `colab sessions` 确认，必要时手动 `colab stop -s {a.session}`。")
+
+
+def cmd_drive(a):
+    s = drive_settings()
+    if a.action == "status":
+        print(drive_status_line(s))
+        return
+    if a.action == "off":
+        _save_drive_settings({**s, "enabled": False})
+        print(f"已关闭云盘备份。rclone 的授权还留着，`{PROG} drive on` 可以直接再打开。")
+        return
+    if not shutil.which("rclone"):
+        die("云盘备份要用 rclone：macOS 运行 `brew install rclone`，Linux 见 https://rclone.org/install/ ，"
+            f"装好后再运行 `{PROG} drive on`。")
+    remote, folder = s.get("remote", DRIVE_REMOTE), a.folder or s.get("folder") or DRIVE_FOLDER
+    if f"{remote}:" not in _rclone("listremotes").stdout.split():
+        print("第一次使用：浏览器会打开 Google 授权页（rclone），选要备份到的 Google 账号并允许。\n"
+              "rclone 只申请 drive.file 权限：只能访问它自己创建的文件，看不到你云盘里的其他东西。", flush=True)
+        # stdout would end with the new config, refresh token included; the login link and progress go to stderr.
+        r = subprocess.run(["rclone", "config", "create", remote, "drive", "scope=drive.file"], stdout=subprocess.DEVNULL)
+        if r.returncode != 0:
+            die(f"rclone 授权没有完成（退出码 {r.returncode}）。重新运行 `{PROG} drive on`。")
+    r = _rclone("mkdir", f"{remote}:{folder}")
+    if r.returncode != 0:
+        die(f"连不上云盘：{r.stderr.strip()[-400:]}\n授权过期或被撤销时，运行 `rclone config reconnect {remote}:` 重新授权。")
+    _save_drive_settings({"enabled": True, "remote": remote, "folder": folder})
+    print(f"✓ 已开启云盘备份：之后 gen / edit 出的每张图都会再存一份到「我的云端硬盘/{folder}」，旁边有同名 .json。\n"
+          f"  不需要再授权，agent 调用也会自动备份。关闭：{PROG} drive off")
 
 
 # ------------------------------------------------------------------ argparse
@@ -624,6 +749,11 @@ def main():
     p.set_defaults(func=cmd_logs)
     sub.add_parser("restart", help="重启 ComfyUI（清空显存和队列，OOM 后用）").set_defaults(func=cmd_restart)
     sub.add_parser("down", help="关机，停止扣 CU").set_defaults(func=cmd_down)
+    p = sub.add_parser("drive", help="云盘备份：on 打开（第一次要在浏览器授权 rclone）/ off 关闭 / status 查看（默认）")
+    p.add_argument("action", nargs="?", default="status", choices=["on", "off", "status"])
+    p.add_argument("--folder", type=_drive_folder, metavar="文件夹",
+                   help=f"备份到「我的云端硬盘」下的哪个文件夹（on 时生效），默认 {DRIVE_FOLDER}")
+    p.set_defaults(func=cmd_drive)
 
     a = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # keep our lines ordered with colab's when piped

@@ -11,6 +11,7 @@ colab usage                           # 一次性：浏览器授权 Google 账�
 ./h3 gen -f prompts.txt --mp 4                        # 批量，用 4MP 先试提示词
 ./h3 edit "Keep <Picture 1> ..., but ..." photo.png   # 改图 / 多图参考
 ./h3 down                             # 关机，停止扣 CU（用完一定要执行）
+./h3 drive on                         # 可选，一次性：之后出的图自动再存一份到谷歌云盘
 ```
 
 ## 结论
@@ -63,6 +64,8 @@ CU 费率除标注实测的以外都来自社区测量。Google 不公布费率�
 
 **固定开销**：实测 `./h3 up` 用时 11.1 分钟，其中下载权重 10 分钟，在 A100 上约 1.6 CU。那次下载没有用上 hf_xet；现在下载放在单独的子进程里，CPU VM 上实测单个文件约 0.15 GB/s，A100 上应该能快一些。所以 Colab 适合攒一批提示词一次跑完。按 Pro 的价格（$9.99/100 CU）算，A100 上一张 16MP 图估计约 0.2 CU，约 $0.02（按每张约 90 秒估算，还没有实测）。作为对比，MiniMax 官方 API 的 4K 图价格约 $0.069 一张。
 
+**为什么不把权重存在谷歌云盘**：2026-11-23 在 2 核 CPU VM 上实测同样 49 GB：从 Hugging Face 下载 0.104 GB/s（7.9 分钟）；从云盘挂载目录读回只有 0.054 GB/s（约 15 分钟），8 路并行读也一样。网上说的“第二次读快 1000 倍”是同一台 VM 上的本地缓存，而 `h3` 每次都是新 VM。另外每台新 VM 挂载云盘都要在浏览器里点一次同意。所以云盘只用来备份出图（见下文），不用来缓存权重。
+
 **一次至少生成几张才划算**：把开机的固定开销平摊到每张 16MP 图上：
 
 | 一次开机生成 | 1 张 | 3 张 | 5 张 | 10 张 | 20 张 | 50 张 |
@@ -93,8 +96,9 @@ CU 费率除标注实测的以外都来自社区测量。Google 不公布费率�
 | `./h3 restart` | 重启 ComfyUI，清空显存和队列 |
 | `./h3 shell` | SSH 登录到 VM |
 | `./h3 down` | 关机，停止计费 |
+| `./h3 drive on [--folder 名字] \| off \| status` | 云盘备份开关，见下文 |
 
-- **输出**：每张图存成 `outputs/t2i_<时间>_<序号>_s<seed>.png`，旁边有同名 `.json`，记录提示词、seed、尺寸和耗时。
+- **输出**：每张图存成 `outputs/t2i_<时间>_<序号>_s<seed>.png`，旁边有同名 `.json`，记录提示词、seed、尺寸和耗时。开了云盘备份时，云盘里也有同名的一份。
 - **多个会话**：`./h3 -s 名字 up` 或者设环境变量 `H3_SESSION`。
 - **画幅和分辨率**：`--aspect` 可选 1:1、4:3、3:4、3:2、2:3、16:9、9:16、21:9。`--mp 16` 对应官方推荐尺寸（如 4096×4096）。有效范围约 4～20MP，4MP 大约快 4 倍。
 
@@ -104,6 +108,19 @@ CU 费率除标注实测的以外都来自社区测量。Google 不公布费率�
 
 习惯写中文短句的话，用 `./h3 up --enhancer` 额外下载 7.3 GB 的 Qwen3.5-9B，之后 `./h3 gen "一只在雪地里的橘猫" --enhance --aspect auto` 会先把中文短句扩写成英文长描述，并由它推荐画幅。
 
+### 出图备份到谷歌云盘
+
+```bash
+brew install rclone       # 一次性（Linux 见 https://rclone.org/install/）
+./h3 drive on             # 一次性：浏览器里授权 rclone，选要备份到的 Google 账号
+```
+
+打开后，每次 `gen` / `edit` 出的图除了下载到本地，还会从 VM 直接传一份到「我的云端硬盘/h3-outputs」，旁边有同名 `.json`。之后不用再授权，agent 调用也会自动备份。`--folder` 可以换文件夹，`./h3 drive off` 关闭，设置存在 `~/.config/h3/drive.json`。
+
+- **怎么做到的**：rclone 只申请 `drive.file` 权限，只能看到它自己创建的文件，碰不到云盘里的其他东西。每次生成前，`h3` 把本机 rclone 配置里 `h3drive` 这一段（含授权令牌）用 `colab upload` 传到 VM 的 `/content/h3_rclone.conf`，VM 第一次用时会从 rclone.org 下载 rclone（约 30 MB）。令牌只放在你自己的 VM 上，VM 关机后就没了。
+- **备份失败不影响出图**：图照样下载到本地，命令行会提示失败原因，`--json` 里是 `backup_error`，退出码不变。
+- **为什么不挂载云盘**：Colab 的 `drive.mount` 在每台新 VM 上都要在浏览器里点一次同意，还要回终端按回车，agent 调用时没法用。
+
 ### 给 agent / 脚本调用
 
 任何 agent（Claude、Codex、Cursor 等）和脚本都可以调用，前提是能执行命令行并能访问 Google。完整规则和 JSON 格式写在 `h3 --help` 里，会随工具一起更新。推荐用下面的一次性写法，无论成功失败最后都会关机：
@@ -112,7 +129,7 @@ CU 费率除标注实测的以外都来自社区测量。Google 不公布费率�
 h3 up; h3 gen "detailed English prompt" --mp 4 -o DIR --json; s=$?; h3 down; exit $s
 ```
 
-加 `--json` 后，stdout 只输出 JSON Lines：每张图一行 `{"event": "image", "ok": true, "path": "...", ...}`，最后一行是 `{"event": "done", ...}`。如果还没开始生成就失败了（例如没有会话），输出的是 `{"event": "error", ...}`。退出码非 0 表示至少有一张失败，下载失败也算。
+加 `--json` 后，stdout 只输出 JSON Lines：每张图一行 `{"event": "image", "ok": true, "path": "...", ...}`（开了云盘备份时还有 `"backup": "h3-outputs/..."`），最后一行是 `{"event": "done", ...}`。如果还没开始生成就失败了（例如没有会话），输出的是 `{"event": "error", ...}`。退出码非 0 表示至少有一张失败，下载失败也算。
 
 在各个 agent 的说明文件（AGENTS.md、CLAUDE.md、`.cursorrules` 等）里加上这一段就够了：
 
@@ -140,6 +157,8 @@ ComfyUI 作为后台进程跑在 VM 上，`remote/h3_comfy.py` 通过 `127.0.0.1
 | 输出里出现 `RuntimeError: Connection was lost.`，之后很久没有动静 | `colab exec` 和 VM 内核的连接断了，它不会自己退出，VM 却一直在计费。h3 会盯着：colab 报告断开后 60 秒内没有新输出，或者 15 分钟完全没有输出，就停止等待。`up` 会在同一台 VM 上重新运行安装（最多 3 次，已完成的步骤跳过）；`gen` / `edit` 直接报错退出，不会自动重试，以免重复出图，VM 仍开着，可以重跑命令或者 `./h3 down` |
 | 下载权重很慢 | 看 `up` 日志里的 `hf_xet：` 一行：显示“未启用”说明退回了普通 HTTP |
 | 在 Claude Code 等沙箱里运行 `colab` 时卡在授权或请求超时 | 沙箱拦截了 `oauth2.googleapis.com` 等域名。在沙箱外运行 |
+| 云盘备份报错，提到 `client_id`、`invalid_client` 或 `unauthorized` | rclone 自带的共享 Google 凭据正在下线（rclone 1.76 提示“2026 年内停止工作”）。按 [rclone 文档](https://rclone.org/drive/#making-your-own-client-id) 建一个自己的 client ID，然后运行 `rclone config update h3drive client_id=<ID> client_secret=<SECRET>` 和 `rclone config reconnect h3drive:` |
+| 云盘备份报错 `token expired` / `invalid_grant` | 授权被撤销或过期了。运行 `rclone config reconnect h3drive:` 重新授权 |
 
 ## 许可证
 
@@ -154,8 +173,8 @@ Colab 不能选择机房。实测分配到过美国（us-east4）和新加坡，
 
 - `h3`：本机命令行入口，Python 3 标准库，不需要装任何依赖。
 - `remote/setup.py`：在 VM 上执行的初始化脚本，负责检查硬件和所在地、安装 ComfyUI、并行下载权重（放在单独的子进程里执行，确保用上 hf_xet）、启动服务，最后写出 `/content/h3_config.json`。
-- `remote/generate.py`：在 VM 上执行的生成任务，每完成一张输出一行 `H3_RESULT`，本机据此下载。
-- `remote/h3_comfy.py`：只用标准库的 ComfyUI API 客户端，负责拼工作流、提交任务、轮询结果、上传参考图。
+- `remote/generate.py`：在 VM 上执行的生成任务，每完成一张输出一行 `H3_RESULT`，本机据此下载；开了云盘备份时先把图传到云盘。
+- `remote/h3_comfy.py`：只用标准库的 ComfyUI API 客户端，负责拼工作流、提交任务、轮询结果、上传参考图；`DriveBackup` 负责用 rclone 备份到云盘。
 - `tools/validate_graphs.py`：用本地（CPU）ComfyUI 的校验逻辑检查工作流，确认节点名、参数名和取值都合法，不需要 GPU，也不需要真实权重。
 
 ## 参考

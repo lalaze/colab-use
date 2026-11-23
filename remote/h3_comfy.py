@@ -388,6 +388,68 @@ def history_text(entry: dict) -> str:
     return ""
 
 
+# --------------------------------------------------------------------------- Google Drive backup
+
+RCLONE_BIN = "/content/rclone"
+RCLONE_ZIP = "https://downloads.rclone.org/rclone-current-linux-{arch}.zip"
+
+
+class BackupError(RuntimeError):
+    pass
+
+
+def ensure_rclone(path: str = RCLONE_BIN) -> str:
+    """Return an rclone binary on this VM, downloading the official build (~32 MB zip) the first time."""
+    if os.path.exists(path):
+        return path
+    if shutil.which("rclone"):
+        return shutil.which("rclone")
+    import io
+    import platform
+    import zipfile
+
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), "amd64")
+    # downloads.rclone.org answers 403 to urllib's default User-Agent.
+    req = urllib.request.Request(RCLONE_ZIP.format(arch=arch), headers={"User-Agent": "h3 (rclone download)"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        data = r.read()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        member = next(n for n in z.namelist() if n.endswith("/rclone"))
+        with z.open(member) as src, open(path + ".tmp", "wb") as dst:
+            shutil.copyfileobj(src, dst)
+    os.chmod(path + ".tmp", 0o755)
+    os.replace(path + ".tmp", path)
+    return path
+
+
+class DriveBackup:
+    """Copies finished images to the user's Google Drive with rclone (set up locally by `h3 drive on`).
+
+    rclone's own OAuth client and token come from the user's local rclone config, which `h3` uploads
+    to the VM; rclone refreshes the token itself, so long runs keep working. No Drive mount is involved.
+    """
+
+    def __init__(self, remote: str, folder: str, config: str):
+        self.remote, self.folder, self.config = remote, folder.strip("/"), config
+        self.bin = ensure_rclone()
+
+    def _run(self, *args: str, stdin: bytes | None = None):
+        import subprocess
+
+        r = subprocess.run([self.bin, *args, "--config", self.config, "--retries", "3", "--low-level-retries", "10",
+                            "-q"], input=stdin, capture_output=True, timeout=900)
+        if r.returncode:
+            raise BackupError((r.stderr or r.stdout).decode("utf-8", "replace").strip()[-400:] or f"rclone exit {r.returncode}")
+
+    def backup(self, image: str, stem: str, meta: dict) -> str:
+        """Upload image as <folder>/<stem><ext> plus <stem>.json holding meta; returns the path inside My Drive."""
+        ext = os.path.splitext(image)[1] or ".png"
+        self._run("copyto", image, f"{self.remote}:{self.folder}/{stem}{ext}")
+        self._run("rcat", f"{self.remote}:{self.folder}/{stem}.json",
+                  stdin=json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8"))
+        return f"{self.folder}/{stem}{ext}"
+
+
 # --------------------------------------------------------------------------- high level
 
 @dataclass
