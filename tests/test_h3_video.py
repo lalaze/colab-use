@@ -119,7 +119,7 @@ class TestVideoGraph(unittest.TestCase):
         self.assertNotIn("last_frame", i2v["inputs"])
 
     def test_turbo_lora_wiring(self):
-        lora_name = "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors"
+        lora_name = "minimax_h3_fl2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors"
         g = h3_comfy.video_graph("prompt", 1344, 768, 124, 7, steps=8, lora=lora_name, **self.COMMON)
         loras = self._find_by_type(g, "LoraLoaderModelOnly")
         self.assertEqual(len(loras), 1)
@@ -156,7 +156,7 @@ class TestModelPathsAndDownload(unittest.TestCase):
     def test_lora_lands_in_loras_dir(self):
         rel = h3_comfy.model_rel_path("turbo_lora")
         self.assertTrue(rel.startswith("loras/"))
-        self.assertEqual(rel, "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors")
+        self.assertEqual(rel, "loras/minimax_h3_fl2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors")
 
         calls = []
 
@@ -170,7 +170,7 @@ class TestModelPathsAndDownload(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             lora_path = h3_comfy._fetch_model(h3_comfy.MODEL_FILES["turbo_lora"], tmp, fake_dl)
             self.assertEqual(lora_path, os.path.join(tmp, "loras",
-                                                     "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors"))
+                                                     "minimax_h3_fl2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors"))
             self.assertTrue(os.path.isfile(lora_path))
             self.assertEqual(calls[-1][2], os.path.join(tmp, "loras"))
 
@@ -196,12 +196,12 @@ class TestModelPathsAndDownload(unittest.TestCase):
 
         vid = h3_comfy.select_model_keys("video", enhancer=True)  # enhancer ignored for video-only
         self.assertEqual(vid, ["text_encoder", "video_dit", "video_vae", "audio_vae", "turbo_lora"])
-        self.assertAlmostEqual(sum(h3_comfy.MODEL_SIZES_GB[k] for k in vid), 53.65, places=2)
+        self.assertAlmostEqual(sum(h3_comfy.MODEL_SIZES_GB[k] for k in vid), 53.49, places=2)
 
         both = h3_comfy.select_model_keys("both")
         self.assertEqual(both.count("text_encoder"), 1)
         self.assertEqual(both, ["dit_int8", "text_encoder", "vae", "video_dit", "video_vae", "audio_vae", "turbo_lora"])
-        self.assertAlmostEqual(sum(h3_comfy.MODEL_SIZES_GB[k] for k in both), 75.80, places=2)
+        self.assertAlmostEqual(sum(h3_comfy.MODEL_SIZES_GB[k] for k in both), 75.64, places=2)
 
 
 class TestConfigAndRunners(unittest.TestCase):

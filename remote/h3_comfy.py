@@ -37,8 +37,8 @@ MODEL_FILES = {
     "audio_vae": ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
     "turbo_lora": (
         "lightx2v/Minimax-h3-Turbo",
-        "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
-        "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+        "minimax_h3_fl2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+        "loras/minimax_h3_fl2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
     ),
 }
 
@@ -52,7 +52,7 @@ MODEL_SIZES_GB = {
     "video_dit": 20.97,
     "video_vae": 2.81,
     "audio_vae": 0.61,
-    "turbo_lora": 2.12,
+    "turbo_lora": 1.96,
 }
 
 # Recommended ~16 MP canvases from the MiniMax-H3-Image model card.

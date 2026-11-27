@@ -31,7 +31,7 @@ colab usage                           # 一次性：浏览器授权 Google 账�
 | 输出 | 4–15 秒视频，24 fps + 32 kHz 立体声音频，原生短边 768（上限 1344×768） | 静态图，原生约 16MP（4096²），文生图与编辑共用一个 checkpoint |
 | DiT | 33B（本工具用 FL2VA 变体，支持 T2V / 首尾帧 I2V） | 33.1B，去掉了音频层 |
 | 文本编码器 | Qwen3-VL-32B int8（取第 50 层 hidden states，与 H3-Image 共用一份） | 同一个 |
-| 采样 | 默认 20 步（res_multistep/simple，蒸馏掉了 CFG）；`--turbo` 配合 LightX2V v1.2 LoRA 降到 8 步 | 6 步，蒸馏掉了 CFG（不支持 negative prompt，也不能改步数） |
+| 采样 | 默认 20 步（res_multistep/simple，蒸馏掉了 CFG）；`--turbo` 配合 LightX2V v1.1 LoRA 降到 8 步 | 6 步，蒸馏掉了 CFG（不支持 negative prompt，也不能改步数） |
 | 条件输入 | 可选首帧（`--image`）与尾帧（`--last`） | 最多 16 张参考图，提示词里用 `<Picture 1>`、`<Picture 2>`… 指代 |
 
 ## 方案对比
@@ -130,8 +130,15 @@ CU 费率除标注实测的以外都来自社区测量。Google 不公布费率�
 - **为什么选这套权重**：
   - 视频 DiT（`minimax_h3_fl2va_pruned_int8_convrot`，20.97 GB）、视频 VAE（int8，2.81 GB）和音频 VAE（fp32，0.61 GB）采用 [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) 打包的 pruned `int8_convrot` 版本，也是官方 ComfyUI 模板默认用的版本；官方原版仓库单分支约 144 GB，在 Colab 上每次开机重新下载太不划算。
   - 文本编码器沿用生图的 `qwen3vl_32b_minimax_h3_int8_convrot`（27.14 GB，与 `Comfy-Org/MiniMax-H3` 里同名文件 sha256 一致），`--models both` 时只下载一份。
-  - 默认 20 步；`--turbo` 加载 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo) 的 8 步 v1.2 LoRA（2.12 GB）。文档说明加速后动作幅度和音频表现会略软，适合快速试提示词和构图，定稿建议去掉 `--turbo` 跑 20 步。
-- **耗时、显存与 CU**：视频生成的实际耗时、峰值显存和 CU 消耗**尚未实测**（单条视频预计需要数分钟；`remote/generate.py` 在执行期间会定期打印心跳，避免本地误判连接断开）。
+  - 默认 20 步；`--turbo` 加载 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo) 的 8 步 v1.1（768p）LoRA（1.96 GB）。没用更新的 v1.2：它多带了 AdaLN 分支的权重，是按未剪枝的原版做的，套在 pruned DiT 上时 ComfyUI 会报 `adaln_proj` 形状不匹配，只能套上一部分（2026-11-27 在 A100 上实测）。文档说明加速后动作幅度和音频表现会略软，适合快速试提示词和构图，定稿建议去掉 `--turbo` 跑 20 步。
+- **耗时、显存与 CU**（2026-11-27 在新加坡的 A100 80GB 上实测，费率 10.99 CU/小时）：
+  - `up --models both`：GPU 排队 9.9 分钟（排队不扣 CU），之后安装只用 4.5 分钟，其中 76 GB 权重用 hf_xet 下载 3.3 分钟（约 0.38 GB/s）。
+  - 5 秒 1344×768 文生视频，20 步：312.8 秒（含第一次把视频模型读进显存），约 0.95 CU。
+  - 同样参数的图生视频，20 步：342.5 秒，约 1.05 CU。
+  - `--turbo` 8 步：约 134 秒（含第一次套 LoRA），约 0.4 CU。
+  - 下载一条 5 秒 mp4（约 3.5 MB）只要几秒。生成完成后 `nvidia-smi` 显示占用约 48～50 GB（不是峰值），80 GB 的卡够用。
+  - `remote/generate.py` 在生成期间每 30 秒打印一行进度，避免本地误判连接断开。
+- **首帧图片要小于约 1 MB**：`colab upload` 把整个文件放进一个请求，2026-11-27 实测 1 MB 用 2.3 秒，3 MB 要 219 秒，8 MB 的 PNG 两次都在 5 分钟后报 408 超时。H3-Image 出的原图（几 MB 到几十 MB）要先缩小再当首帧，例如 `ffmpeg -i in.png -vf scale=1344:768 -q:v 2 first.jpg`（模型反正会把首帧缩放到画布大小）。`h3 edit` 的参考图也受同样的限制。
 
 ### 提示词（生图）
 

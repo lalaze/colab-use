@@ -41,7 +41,7 @@
     - 视频：需要 `h3 up --models video`（或 `--models both`）；提示词写结构化英文长描述（例如
       `integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: ...`），
       不支持 negative prompt；先用 `--turbo`（8 步）试提示词，定稿关 `--turbo`（20 步）。
-      每条视频需要几分钟，具体耗时和 CU 消耗尚未实测；视频命令超时至少给 60 分钟，或放到后台运行；
+      A100 上 5 秒 768p 一条约 5～6 分钟（20 步，约 1 CU）、--turbo 约 2.3 分钟；首帧 / 参考图要先缩小到 1 MB 以内，大文件 colab upload 会超时；视频命令超时至少给 60 分钟，或放到后台运行；
       一次开机里把全部视频任务做完再 h3 down
     - up 约 11 分钟；GPU 都没空时会每 30 秒重试，最多再等 10 分钟（--wait），等待期间不扣 CU，
       等不到就以非 0 退出、不开机。16MP 每张可能要几分钟：生图命令超时至少给 30 分钟，视频至少 60 分钟，或放后台运行
@@ -686,7 +686,7 @@ def cmd_ui(a):
     print("   生图：Templates → 搜 “MiniMax-H3-Image” → Text to Image / Image Edit。模型文件已就位；")
     print("        如果 up 时用了 --dit bf16，在 Load Diffusion Model 节点换成 *_pruned_bf16；没开 --enhancer 就关掉模板里的扩写开关。")
     print("   视频：Templates → 搜 “MiniMax H3 Image to Video”。官方模板默认的文本编码器是 nvfp4 版、LoRA 是 v1.0，")
-    print("        用 h3 装的权重时请在节点里换成 qwen3vl_32b_minimax_h3_int8_convrot 和 v1.2 LoRA。")
+    print("        用 h3 装的权重时请在节点里换成 qwen3vl_32b_minimax_h3_int8_convrot 和 v1.1（768p）LoRA。")
     try:
         sys.exit(subprocess.call(ssh))
     except KeyboardInterrupt:
