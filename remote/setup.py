@@ -1,6 +1,6 @@
-# MiniMax-H3-Image bootstrap. `h3 up` runs this inside the Colab VM's kernel
+# MiniMax-H3 / MiniMax-H3-Image bootstrap. `h3 up` runs this inside the Colab VM's kernel
 # (via `colab exec`), prepending two variables:
-#   H3_CFG       dict: dit, enhancer, comfy_version, check_location
+#   H3_CFG       dict: models, dit, enhancer, comfy_version, check_location, extra_args
 #   H3_COMFY_SRC str:  source of h3_comfy.py
 # It is idempotent: re-running skips what is already installed/downloaded/running.
 
@@ -60,21 +60,51 @@ disk_free_gb = shutil.disk_usage("/content").free / 1e9
 print(f"GPU  {gpu_name}  {vram_gib:.1f} GiB (driver {driver})")
 print(f"RAM  {ram_gib:.1f} GiB   磁盘可用 {disk_free_gb:.0f} GB")
 if vram_gib < 22 or "T4" in gpu_name:
-    raise RuntimeError("这张卡跑不动 MiniMax-H3-Image（T4 不支持 bf16，显存也不够）。`h3 down` 后换 A100 / G4 / H100。")
+    raise RuntimeError("这张卡跑不动 MiniMax-H3（T4 不支持 bf16，显存也不够）。`h3 down` 后换 A100 / G4 / H100。")
 if vram_gib < 39:
     print("⚠️  显存 < 40 GB：DiT 放不进显存，会大量 offload，很慢也很费 CU。建议换 A100 80GB / G4 / H100。")
 
-dit = cfg["dit"]
-if dit == "bf16" and vram_gib < 70:
+models = cfg.get("models", "image")
+if models not in ("image", "video", "both"):
+    raise ValueError(f"unsupported models selection: {models!r}")
+want_image = models in ("image", "both")
+want_video = models in ("video", "both")
+
+dit = cfg.get("dit", "int8")
+if want_image and dit == "bf16" and vram_gib < 70:
     print("⚠️  bf16 DiT 需要 ≥70 GB 显存，自动改用 int8。")
     dit = "int8"
-keys = [f"dit_{dit}", "text_encoder", "vae"] + (["prompt_enhancer"] if cfg["enhancer"] else [])
+enhancer = bool(cfg.get("enhancer")) and want_image
+if cfg.get("enhancer") and not want_image:
+    print("提示：--enhancer 只用于生图，--models video 时已忽略。")
+
+keys = h3_comfy.select_model_keys(models, dit=dit, enhancer=enhancer)
+
 need_gb = sum(h3_comfy.MODEL_SIZES_GB[k] for k in keys)
-print(f"计划  DiT={dit}  提示词扩写={'开' if cfg['enhancer'] else '关'}  权重 {need_gb:.0f} GB")
-if vram_gib < need_gb * 1e9 / GIB + 24:
-    print("     显存放不下全部权重 + 16MP 的中间结果，ComfyUI 会自动在显存/内存之间换入换出（会慢一些）。")
-if disk_free_gb < need_gb + 15:
-    raise RuntimeError(f"磁盘不够：需要约 {need_gb + 15:.0f} GB，可用 {disk_free_gb:.0f} GB。")
+existing_gb = sum(
+    os.path.getsize(os.path.join(MODELS_DIR, h3_comfy.model_rel_path(k))) / 1e9
+    for k in keys
+    if os.path.isfile(os.path.join(MODELS_DIR, h3_comfy.model_rel_path(k)))
+)
+remaining_gb = max(0.0, need_gb - existing_gb)
+
+plan_parts = [f"模型={models}"]
+if want_image:
+    plan_parts.append(f"图像DiT={dit}")
+    plan_parts.append(f"提示词扩写={'开' if enhancer else '关'}")
+if want_video:
+    plan_parts.append("视频DiT=int8+turbo LoRA")
+plan_parts.append(f"权重 {need_gb:.0f} GB")
+print("计划  " + "  ".join(plan_parts))
+
+image_gb = (sum(h3_comfy.MODEL_SIZES_GB[k] for k in keys
+                if k in (f"dit_{dit}", "text_encoder", "vae", "prompt_enhancer")) if want_image else 0.0)
+video_gb = (sum(h3_comfy.MODEL_SIZES_GB[k] for k in keys
+                if k in ("text_encoder", "video_dit", "video_vae", "audio_vae", "turbo_lora")) if want_video else 0.0)
+if vram_gib < max(image_gb, video_gb) * 1e9 / GIB + 24:
+    print("     显存放不下全部权重 + 生成的中间结果，ComfyUI 会自动在显存/内存之间换入换出（会慢一些）。")
+if disk_free_gb < remaining_gb + 15:
+    raise RuntimeError(f"磁盘不够：需要约 {remaining_gb + 15:.0f} GB，可用 {disk_free_gb:.0f} GB。")
 
 if cfg["check_location"]:
     try:
@@ -82,7 +112,7 @@ if cfg["check_location"]:
             loc = json.load(r)
         print(f"VM 位置  {loc.get('country')} / {loc.get('region')} / {loc.get('org')}")
         if loc.get("country") in EXCLUDED:
-            print("⚠️  这台 VM 在 MiniMax-H3-Image 许可证的排除地域（美/欧/英/韩）内，请先确认许可证是否允许你的使用方式。")
+            print("⚠️  这台 VM 在 MiniMax-H3 / MiniMax-H3-Image 许可证的排除地域（美/欧/英/韩）内，请先确认许可证是否允许你的使用方式。")
     except Exception as e:  # noqa: BLE001
         print("VM 位置查询失败:", e)
 
@@ -151,16 +181,50 @@ warn = subprocess.run(["grep", "-iE", "warn|error|kitchen|aimdo", LOG_PATH], cap
 if warn.strip():
     print("日志里值得留意的行：\n" + "\n".join(warn.strip().splitlines()[-12:]))
 
-with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-    json.dump({
-        "dit_file": paths[f"dit_{dit}"],
-        "text_encoder_file": paths["text_encoder"],
-        "vae_file": paths["vae"],
-        "enhancer_file": paths.get("prompt_enhancer"),
-        "comfy_output_dir": OUTPUT_DIR,
-        "launch_args": launch_args,
-    }, f, indent=1)
+existing_cfg = None
+if os.path.exists(CONFIG_PATH):
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            existing_cfg = json.load(f)
+    except (OSError, ValueError):
+        existing_cfg = None
 
-print("H3_DONE " + json.dumps({"gpu": gpu_name, "vram_gib": round(vram_gib, 1), "dit": dit,
-                               "enhancer": bool(cfg["enhancer"]), "minutes": round((time.time() - t_start) / 60, 1)}),
-      flush=True)
+image_cfg = {
+    "dit_file": paths[f"dit_{dit}"],
+    "text_encoder_file": paths["text_encoder"],
+    "vae_file": paths["vae"],
+    "enhancer_file": paths.get("prompt_enhancer"),
+} if want_image else None
+
+video_cfg = {
+    "dit_file": paths["video_dit"],
+    "text_encoder_file": paths["text_encoder"],
+    "video_vae_file": paths["video_vae"],
+    "audio_vae_file": paths["audio_vae"],
+    "turbo_lora_file": paths.get("turbo_lora"),
+} if want_video else None
+
+merged = h3_comfy.merge_config(
+    existing_cfg,
+    launch_args=launch_args,
+    comfy_output_dir=OUTPUT_DIR,
+    image=image_cfg,
+    video=video_cfg,
+)
+with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+    json.dump(merged, f, indent=1)
+
+avail = h3_comfy.available_models(merged)
+img_section = merged.get("image")
+done_dit = (dit if want_image
+            else (("bf16" if "bf16" in os.path.basename(img_section["dit_file"]) else "int8")
+                  if img_section else None))
+done_enhancer = bool(img_section.get("enhancer_file")) if img_section else False
+print("H3_DONE " + json.dumps({
+    "gpu": gpu_name,
+    "vram_gib": round(vram_gib, 1),
+    "dit": done_dit,
+    "enhancer": done_enhancer,
+    "models": avail,
+    "minutes": round((time.time() - t_start) / 60, 1),
+}), flush=True)

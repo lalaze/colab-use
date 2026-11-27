@@ -46,7 +46,8 @@ def main():
     args = ap.parse_args()
 
     base = pathlib.Path(tempfile.mkdtemp(prefix="h3val_"))
-    for _, rel in h3_comfy.MODEL_FILES.values():
+    for key in h3_comfy.MODEL_FILES:
+        rel = h3_comfy.model_rel_path(key)
         p = base / "models" / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"")
@@ -66,11 +67,17 @@ def main():
         ref = client.upload_image(str(png))
         print("uploaded reference as", ref)
 
-        names = {k: os.path.basename(rel) for k, (_, rel) in h3_comfy.MODEL_FILES.items()}
+        names = {k: os.path.basename(h3_comfy.model_rel_path(k)) for k in h3_comfy.MODEL_FILES}
         t2i_template, t2i_system = h3_comfy.load_pe_prompts("t2i")
         edit_template, edit_system = h3_comfy.load_pe_prompts("edit")
         print(f"PE prompts loaded: t2i template {len(t2i_template)} chars, edit template {len(edit_template)} chars")
 
+        v_common = dict(
+            dit=names["video_dit"],
+            text_encoder=names["text_encoder"],
+            video_vae=names["video_vae"],
+            audio_vae=names["audio_vae"],
+        )
         graphs = {
             "t2i int8 16MP": h3_comfy.image_graph("a cat", 4096, 4096, 1, dit=names["dit_int8"],
                                                   text_encoder=names["text_encoder"], vae=names["vae"]),
@@ -83,6 +90,21 @@ def main():
                                                   enhancer=names["prompt_enhancer"], seed=4),
             "enhance edit": h3_comfy.enhance_graph("把车换成冰淇淋车", template=edit_template, system_prompt=edit_system,
                                                    enhancer=names["prompt_enhancer"], seed=5, reference_images=[ref]),
+            "video t2v 16:9 5s 20step": h3_comfy.video_graph(
+                "a cat walking in rain", *h3_comfy.video_canvas("16:9"), h3_comfy.video_length(5), 11,
+                steps=20, **v_common),
+            "video i2v first_frame": h3_comfy.video_graph(
+                "camera slowly pushes in", *h3_comfy.video_canvas("16:9"), h3_comfy.video_length(5), 12,
+                steps=20, first_frame=ref, **v_common),
+            "video i2v first+last": h3_comfy.video_graph(
+                "smooth transition between frames", *h3_comfy.video_canvas("16:9"), h3_comfy.video_length(5), 13,
+                steps=20, first_frame=ref, last_frame=ref, **v_common),
+            "video t2v turbo 8step": h3_comfy.video_graph(
+                "ocean waves at sunset", *h3_comfy.video_canvas("16:9"), h3_comfy.video_length(5), 14,
+                steps=8, lora=names["turbo_lora"], **v_common),
+            "video t2v 9:16 15s": h3_comfy.video_graph(
+                "vertical city skyline timelapse", *h3_comfy.video_canvas("9:16"), h3_comfy.video_length(15), 15,
+                steps=20, **v_common),
         }
         for label, graph in graphs.items():
             try:

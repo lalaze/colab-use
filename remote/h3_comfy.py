@@ -1,10 +1,11 @@
-"""MiniMax-H3-Image client for a local ComfyUI server.
+"""MiniMax-H3-Image and MiniMax-H3 (video+audio) client for a local ComfyUI server.
 
 Builds ComfyUI API-format graphs that mirror the official Comfy-Org templates
-(`image_minimax_h3_image_t2i.json` / `image_minimax_h3_image_edit.json`),
-queues them over HTTP and collects the saved PNGs. Standard library only;
-Pillow is used when available (Colab has it) to read reference image sizes.
-`download_models` runs huggingface_hub in a child process (`python h3_comfy.py download ...`).
+(`image_minimax_h3_image_t2i.json`, `image_minimax_h3_image_edit.json`, and
+`video_minimax_h3_i2v.json`), queues them over HTTP and collects the saved PNGs
+or MP4s. Standard library only; Pillow is used when available (Colab has it) to
+read reference image sizes. `download_models` runs huggingface_hub in a child
+process (`python h3_comfy.py download ...`).
 """
 
 from __future__ import annotations
@@ -24,13 +25,21 @@ from dataclasses import dataclass, field
 
 DEFAULT_URL = "http://127.0.0.1:8188"
 
-# (repo_id, path inside repo == path under ComfyUI/models)
+# (repo_id, path inside repo[, path under ComfyUI/models when different])
 MODEL_FILES = {
     "dit_int8": ("Comfy-Org/MiniMax-H3-Image", "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors"),
     "dit_bf16": ("Comfy-Org/MiniMax-H3-Image", "diffusion_models/minimax_h3_image_pruned_bf16.safetensors"),
     "text_encoder": ("Comfy-Org/MiniMax-H3-Image", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
     "vae": ("Comfy-Org/MiniMax-H3-Image", "vae/minimax_h3_image_vae_fp16.safetensors"),
     "prompt_enhancer": ("Comfy-Org/Qwen3.5", "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors"),
+    "video_dit": ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+    "video_vae": ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_int8_convrot.safetensors"),
+    "audio_vae": ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors"),
+    "turbo_lora": (
+        "lightx2v/Minimax-h3-Turbo",
+        "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+        "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+    ),
 }
 
 # Approximate download sizes in GB (decimal), for disk checks and planning.
@@ -40,6 +49,10 @@ MODEL_SIZES_GB = {
     "text_encoder": 27.14,
     "vae": 1.17,
     "prompt_enhancer": 7.34,
+    "video_dit": 20.97,
+    "video_vae": 2.81,
+    "audio_vae": 0.61,
+    "turbo_lora": 2.12,
 }
 
 # Recommended ~16 MP canvases from the MiniMax-H3-Image model card.
@@ -57,11 +70,60 @@ SIZES_16MP = {
 CANVAS_MULTIPLE = 32
 MP = 1024 * 1024  # the model card's "16 MP" is 4096x4096
 
+VIDEO_FPS = 24
+VIDEO_BASE_SHORT = 768
+VIDEO_MAX_PIXELS = 1344 * 768
+VIDEO_STEPS = 20
+VIDEO_TURBO_STEPS = 8
+
 TEMPLATE_URL = "https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/{name}.json"
 PE_TEMPLATES = {"t2i": "image_minimax_h3_image_t2i", "edit": "image_minimax_h3_image_edit"}
 
 
 # --------------------------------------------------------------------------- weights
+
+def model_rel_path(key_or_entry: str | tuple[str, ...] | list[str]) -> str:
+    """Path under ComfyUI/models where a MODEL_FILES entry lands."""
+    entry = MODEL_FILES[key_or_entry] if isinstance(key_or_entry, str) else key_or_entry
+    return entry[2] if len(entry) > 2 else entry[1]
+
+
+def select_model_keys(models: str = "image", *, dit: str = "int8", enhancer: bool = False) -> list[str]:
+    """Return ordered, deduplicated MODEL_FILES keys for models in ('image', 'video', 'both')."""
+    if models not in ("image", "video", "both"):
+        raise ValueError(f"unsupported models selection: {models!r}")
+    keys: list[str] = []
+    if models in ("image", "both"):
+        keys += [f"dit_{dit}", "text_encoder", "vae"]
+        if enhancer:
+            keys.append("prompt_enhancer")
+    if models in ("video", "both"):
+        if "text_encoder" not in keys:
+            keys.append("text_encoder")
+        keys += ["video_dit", "video_vae", "audio_vae", "turbo_lora"]
+    return keys
+
+
+def _fetch_model(entry: tuple[str, ...] | list[str], models_dir: str, download_fn) -> str:
+    """Download one MODEL_FILES entry into its target path under models_dir."""
+    repo, repo_path = entry[0], entry[1]
+    dest_rel = model_rel_path(entry)
+    dest = os.path.join(models_dir, dest_rel)
+    if dest_rel == repo_path:
+        return download_fn(repo_id=repo, filename=repo_path, local_dir=models_dir)
+    # Root file in repo mapped into a ComfyUI subdir (e.g. loras/<file>): download directly there
+    # so hf_hub_download tracks metadata in place and skips on repeat `up`.
+    if "/" not in repo_path and os.path.basename(dest_rel) == repo_path:
+        dest_dir = os.path.dirname(dest)
+        os.makedirs(dest_dir, exist_ok=True)
+        return download_fn(repo_id=repo, filename=repo_path, local_dir=dest_dir)
+    if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+        return dest
+    src = download_fn(repo_id=repo, filename=repo_path, local_dir=models_dir)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    os.replace(src, dest)
+    return dest
+
 
 def download_models(keys: list[str], models_dir: str, log=lambda s: print(s, flush=True)) -> dict[str, str]:
     """Download MODEL_FILES[keys] into models_dir (parallel) in a fresh Python process; returns key -> path.
@@ -75,7 +137,7 @@ def download_models(keys: list[str], models_dir: str, log=lambda s: print(s, flu
     import subprocess
     import sys
 
-    spec = {k: MODEL_FILES[k] for k in keys}
+    spec = {k: list(MODEL_FILES[k]) for k in keys}
     env = dict(os.environ, HF_XET_HIGH_PERFORMANCE="1")
     proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "download", json.dumps(spec), models_dir],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
@@ -106,10 +168,10 @@ def _download_cli(spec_json: str, models_dir: str):
     spec = json.loads(spec_json)
 
     def fetch(item):
-        key, (repo, path) = item
-        return key, hf_hub_download(repo_id=repo, filename=path, local_dir=models_dir)
+        key, entry = item
+        return key, _fetch_model(entry, models_dir, hf_hub_download)
 
-    with ThreadPoolExecutor(max_workers=len(spec)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, len(spec))) as pool:
         paths = dict(pool.map(fetch, spec.items()))
     print("H3_PATHS " + json.dumps(paths), flush=True)
 
@@ -158,6 +220,40 @@ def nearest_aspect(aspect: str) -> str:
         return "1:1"
     target = math.log(rw / rh)
     return min(SIZES_16MP, key=lambda k: abs(math.log(SIZES_16MP[k][0] / SIZES_16MP[k][1]) - target))
+
+
+def video_length(seconds: float) -> int:
+    """Convert duration in seconds to MiniMax-H3's 17k+5 frame grid at 24 fps."""
+    n = max(5, round(seconds * VIDEO_FPS))
+    return n + (5 - n % 17) % 17
+
+
+def video_canvas(aspect: str = "16:9", short: int = VIDEO_BASE_SHORT) -> tuple[int, int]:
+    """Canvas (w, h) with short edge `short`, area <= 1344*768, sides multiples of 32."""
+    rw, rh = parse_aspect(aspect)
+    ratio = rw / rh
+    if ratio >= 1.0:
+        nom_w, nom_h = short * ratio, float(short)
+    else:
+        nom_w, nom_h = float(short), short / ratio
+    if nom_w * nom_h > VIDEO_MAX_PIXELS:
+        s = math.sqrt(VIDEO_MAX_PIXELS / (nom_w * nom_h))
+        nom_w, nom_h = nom_w * s, nom_h * s
+    fw = int(math.floor(nom_w / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE
+    cw = int(math.ceil(nom_w / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE
+    fh = int(math.floor(nom_h / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE
+    ch = int(math.ceil(nom_h / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE
+    ws = {max(CANVAS_MULTIPLE, v) for v in (fw - CANVAS_MULTIPLE, fw, cw)}
+    hs = {max(CANVAS_MULTIPLE, v) for v in (fh - CANVAS_MULTIPLE, fh, ch)}
+    cands = [(w, h) for w in ws for h in hs if w * h <= VIDEO_MAX_PIXELS]
+    if not cands:
+        cands = [(max(CANVAS_MULTIPLE, fw), max(CANVAS_MULTIPLE, fh))]
+    nom_area = nom_w * nom_h
+    err = lambda c: abs((c[0] / c[1]) / ratio - 1.0)
+    within = [c for c in cands if err(c) <= 0.03]
+    if within:
+        return min(within, key=lambda c: (abs(c[0] * c[1] - nom_area), err(c), -(c[0] * c[1])))
+    return min(cands, key=lambda c: (err(c), abs(c[0] * c[1] - nom_area)))
 
 
 # --------------------------------------------------------------------------- graphs
@@ -223,6 +319,62 @@ def enhance_graph(user_text: str, *, template: str, system_prompt: str, enhancer
         inputs[f"images.image{i}"] = [node, 0]
     g["2"] = {"class_type": "TextGenerateV2", "inputs": inputs}
     g["3"] = {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}}
+    return g
+
+
+def video_graph(prompt: str, width: int, height: int, length: int, seed: int, *,
+                dit: str, text_encoder: str, video_vae: str, audio_vae: str,
+                steps: int = VIDEO_STEPS, lora: str | None = None, lora_strength: float = 1.0,
+                first_frame: str | None = None, last_frame: str | None = None,
+                filename_prefix: str = "h3_video") -> dict:
+    """Text-to-video, or first/last-frame image-to-video (mirrors official `video_minimax_h3_i2v.json`).
+
+    Guidance-distilled (BasicGuider, no negative prompt), res_multistep/simple, 24 fps + 32 kHz stereo audio.
+    """
+    if width % CANVAS_MULTIPLE or height % CANVAS_MULTIPLE:
+        raise ValueError(f"width/height must be multiples of {CANVAS_MULTIPLE}, got {width}x{height}")
+    g = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": dit, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": text_encoder, "type": "minimax", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": video_vae}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": audio_vae}},
+    }
+    model_ref = ["1", 0]
+    if lora is not None:
+        g["15"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["1", 0], "lora_name": lora, "strength_model": float(lora_strength),
+        }}
+        model_ref = ["15", 0]
+
+    cond_inputs = {
+        "clip": ["2", 0], "vae": ["3", 0], "prompt": prompt,
+        "width": width, "height": height, "length": int(length),
+    }
+    if first_frame is not None:
+        g["101"] = {"class_type": "LoadImage", "inputs": {"image": first_frame}}
+        cond_inputs["first_frame"] = ["101", 0]
+    if last_frame is not None:
+        g["102"] = {"class_type": "LoadImage", "inputs": {"image": last_frame}}
+        cond_inputs["last_frame"] = ["102", 0]
+
+    g["5"] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": cond_inputs}
+    g["6"] = {"class_type": "BasicScheduler", "inputs": {
+        "model": model_ref, "scheduler": "simple", "steps": int(steps), "denoise": 1.0,
+    }}
+    g["7"] = {"class_type": "BasicGuider", "inputs": {"model": model_ref, "conditioning": ["5", 0]}}
+    g["8"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}}
+    g["9"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}}
+    g["10"] = {"class_type": "SamplerCustomAdvanced", "inputs": {
+        "noise": ["8", 0], "guider": ["7", 0], "sampler": ["9", 0],
+        "sigmas": ["6", 0], "latent_image": ["5", 1],
+    }}
+    g["11"] = {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}}
+    g["12"] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["10", 0], "vae": ["4", 0]}}
+    g["13"] = {"class_type": "CreateVideo", "inputs": {"images": ["11", 0], "fps": VIDEO_FPS, "audio": ["12", 0]}}
+    g["14"] = {"class_type": "SaveVideo", "inputs": {
+        "video": ["13", 0], "filename_prefix": filename_prefix,
+        "format": "mp4", "format.codec": "h264", "format.codec.encoding": "auto",
+    }}
     return g
 
 
@@ -464,6 +616,45 @@ class Result:
     extra: dict = field(default_factory=dict)
 
 
+@dataclass
+class VideoResult:
+    paths: list[str]
+    prompt: str
+    width: int
+    height: int
+    seed: int
+    seconds: float
+    frames: int
+    fps: int
+    duration: float
+    steps: int
+    turbo: bool
+    extra: dict = field(default_factory=dict)
+
+
+def _collect_outputs(entry: dict, comfy_output_dir: str, save_dir: str | None, tag: str, seed: int,
+                     default_ext: str = ".png", kind_name: str = "image") -> list[str]:
+    """Copy ComfyUI outputs to save_dir under unique names, keeping the original extension."""
+    paths = []
+    for item in history_images(entry):
+        src = os.path.join(comfy_output_dir, item.get("subfolder", ""), item["filename"])
+        if not save_dir:
+            paths.append(src)
+            continue
+        os.makedirs(save_dir, exist_ok=True)
+        ext = os.path.splitext(item["filename"])[1] or default_ext
+        stem = f"{tag}_{time.strftime('%Y%m%d-%H%M%S')}_s{seed}"
+        dst, n = os.path.join(save_dir, f"{stem}{ext}"), 1
+        while os.path.exists(dst):
+            n += 1
+            dst = os.path.join(save_dir, f"{stem}_{n}{ext}")
+        shutil.copy2(src, dst)
+        paths.append(dst)
+    if not paths:
+        raise ComfyError(f"the graph finished without saving a {kind_name}")
+    return paths
+
+
 class H3Image:
     """High-level MiniMax-H3-Image runner on top of a running ComfyUI."""
 
@@ -483,28 +674,8 @@ class H3Image:
         return random.randrange(2**32) if seed is None or seed < 0 else int(seed)
 
     def _collect(self, entry: dict, tag: str, seed: int) -> list[str]:
-        """Copy outputs to save_dir under unique names.
-
-        ComfyUI's own counter (h3_t2i_00001_.png) restarts on every new VM, so
-        reusing it on Drive would overwrite images from earlier sessions.
-        """
-        paths = []
-        for img in history_images(entry):
-            src = os.path.join(self.comfy_output_dir, img.get("subfolder", ""), img["filename"])
-            if not self.save_dir:
-                paths.append(src)
-                continue
-            os.makedirs(self.save_dir, exist_ok=True)
-            stem = f"{tag}_{time.strftime('%Y%m%d-%H%M%S')}_s{seed}"
-            dst, n = os.path.join(self.save_dir, f"{stem}.png"), 1
-            while os.path.exists(dst):
-                n += 1
-                dst = os.path.join(self.save_dir, f"{stem}_{n}.png")
-            shutil.copy2(src, dst)
-            paths.append(dst)
-        if not paths:
-            raise ComfyError("the graph finished without saving an image")
-        return paths
+        return _collect_outputs(entry, self.comfy_output_dir, self.save_dir, tag, seed,
+                                default_ext=".png", kind_name="image")
 
     def enhance(self, text: str, *, reference_images: list[str] | None = None, seed: int | None = None,
                 _uploaded: list[str] | None = None) -> tuple[str, str | None]:
@@ -571,10 +742,150 @@ class H3Image:
                       time.time() - t0, enhance, extra)
 
 
+class H3Video:
+    """High-level MiniMax-H3 video+audio runner on top of a running ComfyUI."""
+
+    def __init__(self, *, dit_file: str, text_encoder_file: str, video_vae_file: str, audio_vae_file: str,
+                 comfy_output_dir: str, turbo_lora_file: str | None = None,
+                 save_dir: str | None = None, url: str = DEFAULT_URL):
+        self.client = ComfyClient(url)
+        self.dit = os.path.basename(dit_file)
+        self.text_encoder = os.path.basename(text_encoder_file)
+        self.video_vae = os.path.basename(video_vae_file)
+        self.audio_vae = os.path.basename(audio_vae_file)
+        self.turbo_lora = os.path.basename(turbo_lora_file) if turbo_lora_file else None
+        self.comfy_output_dir = comfy_output_dir
+        self.save_dir = save_dir
+
+    def _collect(self, entry: dict, tag: str, seed: int) -> list[str]:
+        return _collect_outputs(entry, self.comfy_output_dir, self.save_dir, tag, seed,
+                                default_ext=".mp4", kind_name="video")
+
+    def generate(self, prompt: str, *, first_frame: str | None = None, last_frame: str | None = None,
+                 aspect: str | None = None, seconds: float = 5, res: int = VIDEO_BASE_SHORT,
+                 steps: int | None = None, turbo: bool = False, seed: int | None = None,
+                 filename_prefix: str = "h3_video") -> VideoResult:
+        if turbo and not self.turbo_lora:
+            raise ComfyError("turbo 模式需要 LoRA 权重，但当前 VM 没有下载 turbo LoRA（请重新运行 `h3 up --models video` 或 `--models both`）")
+        t0 = time.time()
+        if aspect is None:
+            # first_frame is stretched to canvas by MiniMaxH3ImageToVideo, so default to its aspect ratio.
+            ref = first_frame or last_frame
+            if ref:
+                try:
+                    from PIL import Image
+
+                    with Image.open(ref) as im:
+                        aspect = f"{im.width}:{im.height}"
+                except ImportError:
+                    aspect = "16:9"
+            else:
+                aspect = "16:9"
+        width, height = video_canvas(aspect, short=res)
+        frames = video_length(seconds)
+        actual_steps = (VIDEO_TURBO_STEPS if turbo else VIDEO_STEPS) if steps is None else int(steps)
+        seed = H3Image._seed(seed)
+        uploaded_first = self.client.upload_image(first_frame) if first_frame else None
+        uploaded_last = self.client.upload_image(last_frame) if last_frame else None
+        entry = self.client.run(video_graph(
+            prompt, width, height, frames, seed,
+            dit=self.dit, text_encoder=self.text_encoder,
+            video_vae=self.video_vae, audio_vae=self.audio_vae,
+            steps=actual_steps, lora=self.turbo_lora if turbo else None,
+            first_frame=uploaded_first, last_frame=uploaded_last,
+            filename_prefix=filename_prefix,
+        ))
+        return VideoResult(
+            paths=self._collect(entry, filename_prefix, seed),
+            prompt=prompt, width=width, height=height, seed=seed,
+            seconds=time.time() - t0, frames=frames, fps=VIDEO_FPS,
+            duration=round(frames / VIDEO_FPS, 2), steps=actual_steps, turbo=bool(turbo),
+        )
+
+
+# --------------------------------------------------------------------------- VM config
+
+_IMAGE_REQUIRED = ("dit_file", "text_encoder_file", "vae_file")
+_VIDEO_REQUIRED = ("dit_file", "text_encoder_file", "video_vae_file", "audio_vae_file")
+
+
+def _section_alive(section: dict | None, required: tuple[str, ...], optional: tuple[str, ...] = ()) -> dict | None:
+    if not isinstance(section, dict):
+        return None
+    if not all(section.get(k) and os.path.isfile(section[k]) for k in required):
+        return None
+    out = dict(section)
+    for k in optional:
+        if out.get(k) and not os.path.isfile(out[k]):
+            out[k] = None
+    return out
+
+
+def normalize_config(raw: dict) -> dict:
+    """Accept both legacy flat h3_config.json (image-only) and nested {image, video} config."""
+    if "image" in raw or "video" in raw:
+        return {
+            "launch_args": raw.get("launch_args"),
+            "comfy_output_dir": raw.get("comfy_output_dir"),
+            "image": raw.get("image"),
+            "video": raw.get("video"),
+        }
+    image = {k: raw[k] for k in ("dit_file", "text_encoder_file", "vae_file", "enhancer_file", "save_dir") if k in raw}
+    return {
+        "launch_args": raw.get("launch_args"),
+        "comfy_output_dir": raw.get("comfy_output_dir"),
+        "image": image or None,
+        "video": None,
+    }
+
+
+def merge_config(existing: dict | None, *, launch_args: list[str], comfy_output_dir: str,
+                 image: dict | None = None, video: dict | None = None) -> dict:
+    """Merge newly installed model section(s) with any previously installed section whose files still exist."""
+    prev = normalize_config(existing) if existing else {}
+    merged_image = image if image is not None else _section_alive(prev.get("image"), _IMAGE_REQUIRED, ("enhancer_file",))
+    merged_video = video if video is not None else _section_alive(prev.get("video"), _VIDEO_REQUIRED, ("turbo_lora_file",))
+    return {
+        "launch_args": launch_args,
+        "comfy_output_dir": comfy_output_dir,
+        "image": merged_image,
+        "video": merged_video,
+    }
+
+
+def available_models(cfg: dict) -> list[str]:
+    norm = normalize_config(cfg)
+    return [m for m in ("image", "video") if norm.get(m)]
+
+
+def make_runners(raw_cfg: dict, *, url: str = DEFAULT_URL) -> tuple[H3Image | None, H3Video | None, list[str] | None]:
+    """Build (H3Image | None, H3Video | None, launch_args) from old or new h3_config.json."""
+    cfg = normalize_config(raw_cfg)
+    out_dir = cfg["comfy_output_dir"]
+    image_runner = H3Image(**cfg["image"], comfy_output_dir=out_dir, url=url) if cfg.get("image") else None
+    video_runner = H3Video(**cfg["video"], comfy_output_dir=out_dir, url=url) if cfg.get("video") else None
+    return image_runner, video_runner, cfg.get("launch_args")
+
+
+def dispatch_job(kind: str, job: dict, *, image_runner: H3Image | None, video_runner: H3Video | None):
+    """Run one job dict on the appropriate runner, raising a clear ComfyError when that model set isn't installed."""
+    if kind in ("t2i", "edit"):
+        if image_runner is None:
+            raise ComfyError("这台 VM 没有装图像模型：先运行 `h3 up --models image`（或 `--models both`）")
+        return image_runner.generate(**job) if kind == "t2i" else image_runner.edit(**job)
+    if kind in ("t2v", "i2v"):
+        if video_runner is None:
+            raise ComfyError("这台 VM 没有装视频模型：先运行 `h3 up --models video`（或 `--models both`）")
+        kwargs = dict(job)
+        kwargs.setdefault("filename_prefix", f"h3_{kind}")
+        return video_runner.generate(**kwargs)
+    raise ValueError(f"unsupported job kind: {kind!r}")
+
+
 if __name__ == "__main__":
     import sys
 
     if len(sys.argv) == 4 and sys.argv[1] == "download":
         _download_cli(sys.argv[2], sys.argv[3])
     else:
-        raise SystemExit("usage: python h3_comfy.py download '<json {key: [repo, path]}>' <models_dir>")
+        raise SystemExit("usage: python h3_comfy.py download '<json {key: [repo, path[, dest]]}>' <models_dir>")

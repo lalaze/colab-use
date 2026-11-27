@@ -1,36 +1,38 @@
-# colab-use：用 Colab 跑 MiniMax-H3-Image 生图
+# colab-use：用 Colab 跑 MiniMax-H3 生图与生视频
 
-全程在终端里完成，不用打开 notebook。底层用的是谷歌官方的 [Colab CLI](https://github.com/googlecolab/google-colab-cli)（`colab` 命令，2026 年 6 月发布），本仓库的 `./h3` 在它外面包了一层，负责开机、装环境、生成、下载和关机。
+全程在终端里完成，不用打开 notebook。底层用的是谷歌官方的 [Colab CLI](https://github.com/googlecolab/google-colab-cli)（`colab` 命令，2026 年 6 月发布），本仓库的 `./h3` 在它外面包了一层，负责开机、装环境、生成（MiniMax-H3-Image 文生图/改图，以及 MiniMax-H3 文生视频/图生视频含立体声音频）、下载和关机。
 
 ```bash
 uv tool install google-colab-cli      # 一次性：安装官方 Colab CLI
 colab usage                           # 一次性：浏览器授权 Google 账号，顺便看 CU 余额
 
-./h3 up                               # 开 A100 80GB（没空就换 G4、自动重试）→ 装 ComfyUI → 下载 ~49GB 权重 → 启动（约 10 分钟）
+./h3 up                               # 开 A100 80GB（没空就换 G4、自动重试）→ 装 ComfyUI → 下载 ~49GB 生图权重 → 启动（约 10 分钟）
+./h3 up --models both                 # 同时下载生图 + 视频权重（~76GB，共用文本编码器）；只做视频用 --models video（~54GB）
 ./h3 gen "A detailed English prompt ..." -n 2         # 文生图，PNG 下载到 ./outputs/
 ./h3 gen -f prompts.txt --mp 4                        # 批量，用 4MP 先试提示词
 ./h3 edit "Keep <Picture 1> ..., but ..." photo.png   # 改图 / 多图参考
+./h3 video "integrated_multimodal_description: ..."   # 文生视频（MP4，24fps + 立体声），加 --image / --last 为图生视频
 ./h3 down                             # 关机，停止扣 CU（用完一定要执行）
-./h3 drive on                         # 可选，一次性：之后出的图自动再存一份到谷歌云盘
+./h3 drive on                         # 可选，一次性：之后出的图/视频自动再存一份到谷歌云盘
 ```
 
 ## 结论
 
-- **生图要用的是 `MiniMax-H3-Image`**（2026-11-10 开源）。`MiniMax-H3` 本体是**视频+音频**模型，不出静态图。
-- **推荐的组合是 ComfyUI ≥ 0.45 加 [Comfy-Org 重新打包的权重](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)**，DiT 和文本编码器都用 int8-ConvRot，一共约 49 GB。官方 diffusers 仓库需要下载约 135 GB，在 Colab 上每次开机都得重新下载，所以不划算。
+- **生图用 `MiniMax-H3-Image`**（2026-11-10 开源），**视频+音频用 `MiniMax-H3`**（FL2VA 模型，支持文生视频和首帧/首尾帧图生视频）。两者共用同一个 Qwen3-VL-32B int8 文本编码器，通过 `./h3 up --models image|video|both` 按需下载。
+- **推荐的组合是 ComfyUI ≥ 0.45 加 Comfy-Org 重新打包的 int8-ConvRot 权重**（[MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) ~49 GB，[MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) ~54 GB，两套合并 ~76 GB）。官方原版仓库单套约 135～144 GB，在 Colab 上每次开机都得重新下载，不划算。
 - **GPU 首选 A100 80GB**（实测约 8.9 CU/小时）。Pro+ 用户用 G4（RTX PRO 6000 96GB）更快。L4 和 T4 不推荐。
 - **省 CU 的办法**：Colab 按 VM 开着的时长计费，不管 GPU 有没有在算。所以要攒一批提示词一次跑完，再立刻 `./h3 down`。批量任务可以加 `--down`，跑完自动关机。
-- ⚠️ **许可证不覆盖美国、欧盟、英国和韩国**，而 Colab 的 VM 不能选地区，经常分配在美国。详见下文「许可证」一节。
+- ⚠️ **两者的许可证都不覆盖美国、欧盟、英国和韩国**，而 Colab 的 VM 不能选地区，经常分配在美国。详见下文「许可证」一节。
 
 ## H3 和 H3-Image
 
-| | MiniMax-H3 | MiniMax-H3-Image |
+| | MiniMax-H3（`./h3 video`） | MiniMax-H3-Image（`./h3 gen` / `edit`） |
 |---|---|---|
-| 输出 | 4–15 秒视频，带立体声音频，768p（2K 超分模块未开源） | 静态图，原生约 16MP（4096²），文生图与编辑共用一个 checkpoint |
-| DiT | 33B（FL2VA / Ref2VA 两个变体） | 33.1B，去掉了音频层 |
-| 文本编码器 | Qwen3-VL-32B，取第 50 层 hidden states | 同一个 |
-| 采样 | — | 6 步，蒸馏掉了 CFG（不支持 negative prompt，也不能改步数） |
-| 编辑 | — | 最多 16 张参考图，提示词里用 `<Picture 1>`、`<Picture 2>`… 指代 |
+| 输出 | 4–15 秒视频，24 fps + 32 kHz 立体声音频，原生短边 768（上限 1344×768） | 静态图，原生约 16MP（4096²），文生图与编辑共用一个 checkpoint |
+| DiT | 33B（本工具用 FL2VA 变体，支持 T2V / 首尾帧 I2V） | 33.1B，去掉了音频层 |
+| 文本编码器 | Qwen3-VL-32B int8（取第 50 层 hidden states，与 H3-Image 共用一份） | 同一个 |
+| 采样 | 默认 20 步（res_multistep/simple，蒸馏掉了 CFG）；`--turbo` 配合 LightX2V v1.2 LoRA 降到 8 步 | 6 步，蒸馏掉了 CFG（不支持 negative prompt，也不能改步数） |
+| 条件输入 | 可选首帧（`--image`）与尾帧（`--last`） | 最多 16 张参考图，提示词里用 `<Picture 1>`、`<Picture 2>`… 指代 |
 
 ## 方案对比
 
@@ -87,9 +89,10 @@ CU 费率除标注实测的以外都来自社区测量。Google 不公布费率�
 
 | 命令 | 作用 |
 |---|---|
-| `./h3 up [--gpu A100,G4,H100] [--wait 10m] [--dit int8\|bf16] [--enhancer]` | 开机、装 ComfyUI、下载权重、启动服务。可以重复执行，已有的步骤会跳过。会话已存在时直接复用，不会再开一台。开机时按 `--gpu` 的顺序申请（默认 `A100,G4`，都加 `--high-mem`），都没空就每 30 秒再试一轮，最多等 `--wait`（默认 10 分钟，`0` 表示只试一轮）。账号没权限的 GPU 会自动跳过 |
+| `./h3 up [--models image\|video\|both] [--gpu A100,G4,H100] [--wait 10m] [--dit int8\|bf16] [--enhancer]` | 开机、装 ComfyUI、下载权重、启动服务。`--models` 默认 `image`（~49 GB），`video`（~54 GB），`both`（~76 GB）；在同一台 VM 上先后装不同套装会自动合并保留。开机时按 `--gpu` 的顺序申请（默认 `A100,G4`，都加 `--high-mem`），都没空就每 30 秒再试一轮，最多等 `--wait`（默认 10 分钟，`0` 表示只试一轮）。账号没权限的 GPU 会自动跳过 |
 | `./h3 gen "prompt" [-n 2] [--aspect 16:9] [--mp 16] [--seed 42] [--enhance] [--down]` | 文生图。`-f prompts.txt` 为批量模式，每行一条，`#` 开头的行忽略 |
 | `./h3 edit "prompt" a.png [b.png ...]` | 图像编辑或多图参考（最多 16 张），提示词里用 `<Picture 1>`、`<Picture 2>`… 指代 |
+| `./h3 video "prompt" [--image FIRST] [--last LAST] [--seconds 5] [--aspect 16:9] [--res 768] [--steps N] [--turbo] [-n 1] [--down]` | 文生视频 / 首尾帧图生视频（MP4，24 fps + 32 kHz 立体声）。`-f prompts.txt` 批量模式。需先 `up --models video` 或 `both` |
 | `./h3 ui` | 通过 SSH 端口转发，在本机浏览器打开 `http://127.0.0.1:8188` 使用 ComfyUI 网页界面，只有你自己能访问 |
 | `./h3 status` | 会话信息、GPU 显存和利用率、ComfyUI 队列、CU 余额和费率 |
 | `./h3 logs [-n 200]` | ComfyUI 日志末尾（排查 OOM 或报错用） |
@@ -98,11 +101,39 @@ CU 费率除标注实测的以外都来自社区测量。Google 不公布费率�
 | `./h3 down` | 关机，停止计费 |
 | `./h3 drive on [--folder 名字] \| off \| status` | 云盘备份开关，见下文 |
 
-- **输出**：每张图存成 `outputs/t2i_<时间>_<序号>_s<seed>.png`，旁边有同名 `.json`，记录提示词、seed、尺寸和耗时。开了云盘备份时，云盘里也有同名的一份。
+- **输出**：生图存成 `outputs/t2i_<时间>_<序号>_s<seed>.png`（编辑为 `edit_...png`），视频存成 `outputs/t2v_<时间>_<序号>_s<seed>.mp4`（图生视频为 `i2v_...mp4`），旁边都有同名 `.json`，记录提示词、seed、尺寸、帧数和耗时。开了云盘备份时，云盘里也有同名的一份。
 - **多个会话**：`./h3 -s 名字 up` 或者设环境变量 `H3_SESSION`。
-- **画幅和分辨率**：`--aspect` 可选 1:1、4:3、3:4、3:2、2:3、16:9、9:16、21:9。`--mp 16` 对应官方推荐尺寸（如 4096×4096）。有效范围约 4～20MP，4MP 大约快 4 倍。
+- **画幅和分辨率**：生图 `--aspect` 可选 1:1、4:3、3:4、3:2、2:3、16:9、9:16、21:9，`--mp 16` 对应官方推荐尺寸（如 4096×4096），有效范围约 4～20MP，4MP 大约快 4 倍。视频原生短边 768，面积上限 1344×768（16:9），图生视频不传 `--aspect` 时自动按首帧（或尾帧）比例计算画布。
 
-### 提示词
+### 生成视频
+
+先带 `--models video`（只做视频，~54 GB）或 `--models both`（图+视频，~76 GB）开机，再用 `./h3 video` 生成：
+
+```bash
+./h3 up --models video
+
+# 文生视频（T2V，默认 5 秒、16:9 1344×768、20 步）
+./h3 video "integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: ..."
+
+# 首帧图生视频（I2V，不指定 --aspect 时按首帧图片比例算画布）
+./h3 video "integrated_multimodal_description: [Shot 1] ..." --image first.png --seconds 8
+
+# 首尾帧生视频
+./h3 video "integrated_multimodal_description: [Shot 1] ..." --image first.png --last last.png --seconds 6
+
+# 用 LightX2V 8 步 LoRA 快速试提示词，定稿时去掉 --turbo 跑 20 步
+./h3 video "integrated_multimodal_description: [Shot 1] ..." --turbo --res 480
+```
+
+- **提示词**：官方推荐**结构化英文长描述**（包含分镜画面、镜头运动、环境音与配乐），例如 `integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: ...`，详见[官方视频提示词指南](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md)。模型不支持 negative prompt。
+- **时长与帧数**：`--seconds` 接受 4～15 秒，模型要求帧数为 `17k + 5`（24 fps），例如 4 s→107 帧、5 s→124 帧、10 s→243 帧、15 s→362 帧；音频为 32 kHz 立体声。
+- **为什么选这套权重**：
+  - 视频 DiT（`minimax_h3_fl2va_pruned_int8_convrot`，20.97 GB）、视频 VAE（int8，2.81 GB）和音频 VAE（fp32，0.61 GB）采用 [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) 打包的 pruned `int8_convrot` 版本，也是官方 ComfyUI 模板默认用的版本；官方原版仓库单分支约 144 GB，在 Colab 上每次开机重新下载太不划算。
+  - 文本编码器沿用生图的 `qwen3vl_32b_minimax_h3_int8_convrot`（27.14 GB，与 `Comfy-Org/MiniMax-H3` 里同名文件 sha256 一致），`--models both` 时只下载一份。
+  - 默认 20 步；`--turbo` 加载 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo) 的 8 步 v1.2 LoRA（2.12 GB）。文档说明加速后动作幅度和音频表现会略软，适合快速试提示词和构图，定稿建议去掉 `--turbo` 跑 20 步。
+- **耗时、显存与 CU**：视频生成的实际耗时、峰值显存和 CU 消耗**尚未实测**（单条视频预计需要数分钟；`remote/generate.py` 在执行期间会定期打印心跳，避免本地误判连接断开）。
+
+### 提示词（生图）
 
 模型最适合**详细的英文描述**：主体、构图、光线、材质，以及画面里要出现的文字（用引号括起来）。它不支持 negative prompt，不想要的东西直接写进正向提示词。
 
@@ -115,7 +146,7 @@ brew install rclone       # 一次性（Linux 见 https://rclone.org/install/）
 ./h3 drive on             # 一次性：浏览器里授权 rclone，选要备份到的 Google 账号
 ```
 
-打开后，每次 `gen` / `edit` 出的图除了下载到本地，还会从 VM 直接传一份到「我的云端硬盘/h3-outputs」，旁边有同名 `.json`。之后不用再授权，agent 调用也会自动备份。`--folder` 可以换文件夹，`./h3 drive off` 关闭，设置存在 `~/.config/h3/drive.json`。
+打开后，每次 `gen` / `edit` / `video` 出的文件除了下载到本地，还会从 VM 直接传一份到「我的云端硬盘/h3-outputs」，旁边有同名 `.json`。之后不用再授权，agent 调用也会自动备份。`--folder` 可以换文件夹，`./h3 drive off` 关闭，设置存在 `~/.config/h3/drive.json`。
 
 - **怎么做到的**：rclone 只申请 `drive.file` 权限，只能看到它自己创建的文件，碰不到云盘里的其他东西。每次生成前，`h3` 把本机 rclone 配置里 `h3drive` 这一段（含授权令牌）用 `colab upload` 传到 VM 的 `/content/h3_rclone.conf`，VM 第一次用时会从 rclone.org 下载 rclone（约 30 MB）。令牌只放在你自己的 VM 上，VM 关机后就没了。
 - **备份失败不影响出图**：图照样下载到本地，命令行会提示失败原因，`--json` 里是 `backup_error`，退出码不变。
@@ -127,13 +158,14 @@ brew install rclone       # 一次性（Linux 见 https://rclone.org/install/）
 
 ```bash
 h3 up; h3 gen "detailed English prompt" --mp 4 -o DIR --json; s=$?; h3 down; exit $s
+h3 up --models video; h3 video "integrated_multimodal_description: ..." -o DIR --json; s=$?; h3 down; exit $s
 ```
 
-加 `--json` 后，stdout 只输出 JSON Lines：每张图一行 `{"event": "image", "ok": true, "path": "...", ...}`（开了云盘备份时还有 `"backup": "h3-outputs/..."`），最后一行是 `{"event": "done", ...}`。如果还没开始生成就失败了（例如没有会话），输出的是 `{"event": "error", ...}`。退出码非 0 表示至少有一张失败，下载失败也算。
+加 `--json` 后，stdout 只输出 JSON Lines：生图每张一行 `{"event": "image", "ok": true, "path": "...", ...}`，视频每条一行 `{"event": "video", "ok": true, "path": "...", "frames": 124, "fps": 24, ...}`（开了云盘备份时还有 `"backup": "h3-outputs/..."`），最后一行是 `{"event": "done", ...}`。如果还没开始生成就失败了（例如没有会话或参数错误），输出的是 `{"event": "error", ...}`。退出码非 0 表示至少有一张/一条失败，下载失败也算。
 
 在各个 agent 的说明文件（AGENTS.md、CLAUDE.md、`.cursorrules` 等）里加上这一段就够了：
 
-> 需要生成或修改图片时，用 `h3` 命令（MiniMax-H3-Image，跑在 Colab GPU 上，按开机时长计费）。调用前先运行 `h3 --help`，读其中「给 agent / 脚本调用」一节，并严格按里面的规则使用；用完必须执行 `h3 down`。
+> 需要生成或修改图片、或生成视频时，用 `h3` 命令（MiniMax-H3-Image / MiniMax-H3，跑在 Colab GPU 上，按开机时长计费）。调用前先运行 `h3 --help`，读其中「给 agent / 脚本调用」一节，并严格按里面的规则使用；用完必须执行 `h3 down`。
 
 ### 原理
 
@@ -144,7 +176,7 @@ h3 up; h3 gen "detailed English prompt" --mp 4 -o DIR --json; s=$?; h3 down; exi
 - `colab upload` / `colab download` 传参考图和结果。
 - `colab ssh --proxy-mode` 用来做端口转发。
 
-ComfyUI 作为后台进程跑在 VM 上，`remote/h3_comfy.py` 通过 `127.0.0.1:8188` 的 API 提交工作流。工作流参数和官方模板一致：euler / simple / 6 步 / cfg 1。
+ComfyUI 作为后台进程跑在 VM 上，`remote/h3_comfy.py` 通过 `127.0.0.1:8188` 的 API 提交工作流。生图参数和官方模板一致（euler / simple / 6 步 / cfg 1）；视频参数和官方 `video_minimax_h3_i2v` 模板一致（res_multistep / simple / 默认 20 步，`--turbo` 8 步 / BasicGuider / 24 fps + 立体声音频 MP4）。
 
 ### 常见问题
 
@@ -154,7 +186,7 @@ ComfyUI 作为后台进程跑在 VM 上，`remote/h3_comfy.py` 通过 `127.0.0.1
 | 授权成功了，但下一条命令又要重新登录；之前出现过 `Could not save the OAuth token to the OS keyring` | macOS 钥匙串不可写（常见于 SSH 登录的终端）。先运行 `security unlock-keychain ~/Library/Keychains/login.keychain-db`，再重新授权 |
 | `./h3 up` 报「都没有空闲」 | 这几种 GPU 一直返回 `Service Unavailable`（503）。付费也不保证能拿到卡，2026 年 6 月起 A100、H100、G4 经常紧张，官方说是算力不够（[colabtools#6014](https://github.com/googlecolab/colabtools/issues/6014)）。等待期间没有开机，不扣 CU。可以过一会儿再试，加大 `--wait`（如 `--wait 30m`），或者多加几种 GPU（如 `--gpu A100,G4,H100`） |
 | `./h3 up` 说账号下多了一台「没有本地记录的 VM」 | 申请 GPU 的请求超时了，但服务器还是分配了 VM。这台 VM 在计费，`h3 down` 和 `colab stop` 都关不掉。打开 Colab 网页，在「运行时 → 管理会话」里终止它，再重新 `./h3 up` |
-| 输出里出现 `RuntimeError: Connection was lost.`，之后很久没有动静 | `colab exec` 和 VM 内核的连接断了，它不会自己退出，VM 却一直在计费。h3 会盯着：colab 报告断开后 60 秒内没有新输出，或者 15 分钟完全没有输出，就停止等待。`up` 会在同一台 VM 上重新运行安装（最多 3 次，已完成的步骤跳过）；`gen` / `edit` 直接报错退出，不会自动重试，以免重复出图，VM 仍开着，可以重跑命令或者 `./h3 down` |
+| 输出里出现 `RuntimeError: Connection was lost.`，之后很久没有动静 | `colab exec` 和 VM 内核的连接断了，它不会自己退出，VM 却一直在计费。h3 会盯着：colab 报告断开后 60 秒内没有新输出，或者 15 分钟完全没有输出，就停止等待。`up` 会在同一台 VM 上重新运行安装（最多 3 次，已完成的步骤跳过）；`gen` / `edit` / `video` 直接报错退出，不会自动重试，以免重复生成，VM 仍开着，可以重跑命令或者 `./h3 down` |
 | 下载权重很慢 | 看 `up` 日志里的 `hf_xet：` 一行：显示“未启用”说明退回了普通 HTTP |
 | 在 Claude Code 等沙箱里运行 `colab` 时卡在授权或请求超时 | 沙箱拦截了 `oauth2.googleapis.com` 等域名。在沙箱外运行 |
 | 云盘备份报错，提到 `client_id`、`invalid_client` 或 `unauthorized` | rclone 自带的共享 Google 凭据正在下线（rclone 1.76 提示“2026 年内停止工作”）。按 [rclone 文档](https://rclone.org/drive/#making-your-own-client-id) 建一个自己的 client ID，然后运行 `rclone config update h3drive client_id=<ID> client_secret=<SECRET>` 和 `rclone config reconnect h3drive:` |
@@ -162,25 +194,34 @@ ComfyUI 作为后台进程跑在 VM 上，`remote/h3_comfy.py` 通过 `127.0.0.1
 
 ## 许可证
 
-MiniMax-H3-Image Community License（[原文](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE)）的要点：
+**MiniMax-H3-Image**（生图，[原文](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE)）要点：
 
 - 授权地域为全球，**但排除欧盟、英国、韩国和美国**；在排除地域使用模型或其输出不在授权范围内。排除地域的用户可以联系 MiniMax 单独申请授权。
 - 年收入超过 100 万美元，或者对第三方提供托管服务（API、网页等），需要事先申请书面授权。
+
+**MiniMax-H3**（视频，[原文](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)）要点：
+
+- 授权地域同样**排除欧盟、英国、韩国和美国**（与 H3-Image 相同）。
+- 商用产品年收入超过 **2000 万美元**需事先申请书面授权。
+- 商用产品界面需要显著标明 **"MiniMax H3"**。
+- 另注意：ComfyUI 文档里写着「本地生成内容商用要通过 Comfy 获取授权」，这与 MiniMax 许可证原文不一致，商用前请先自行确认。
 
 Colab 不能选择机房。实测分配到过美国（us-east4）和新加坡，同一账号每次可能不同。`./h3 up` 会通过 ipinfo.io 显示 VM 所在地（用 `--no-location-check` 关掉）。运行前请自己确认用法是否合规。
 
 ## 文件说明
 
 - `h3`：本机命令行入口，Python 3 标准库，不需要装任何依赖。
-- `remote/setup.py`：在 VM 上执行的初始化脚本，负责检查硬件和所在地、安装 ComfyUI、并行下载权重（放在单独的子进程里执行，确保用上 hf_xet）、启动服务，最后写出 `/content/h3_config.json`。
-- `remote/generate.py`：在 VM 上执行的生成任务，每完成一张输出一行 `H3_RESULT`，本机据此下载；开了云盘备份时先把图传到云盘。
-- `remote/h3_comfy.py`：只用标准库的 ComfyUI API 客户端，负责拼工作流、提交任务、轮询结果、上传参考图；`DriveBackup` 负责用 rclone 备份到云盘。
-- `tools/validate_graphs.py`：用本地（CPU）ComfyUI 的校验逻辑检查工作流，确认节点名、参数名和取值都合法，不需要 GPU，也不需要真实权重。
+- `remote/setup.py`：在 VM 上执行的初始化脚本，负责检查硬件和所在地、安装 ComfyUI、按 `--models` 并行下载生图/视频权重（放在单独的子进程里执行，确保用上 hf_xet）、启动服务，最后合并写出 `/content/h3_config.json`。
+- `remote/generate.py`：在 VM 上执行的生成任务（生图/改图/视频），执行期间定期打印心跳防止连接误判超时；每完成一条输出一行 `H3_RESULT`，本机据此下载；开了云盘备份时先把结果传到云盘。
+- `remote/h3_comfy.py`：只用标准库的 ComfyUI API 客户端，负责拼生图与视频工作流、提交任务、轮询结果、上传参考图、解析与合并配置；`DriveBackup` 负责用 rclone 备份到云盘。
+- `tools/validate_graphs.py`：用本地（CPU）ComfyUI 的校验逻辑检查全部生图与视频工作流，确认节点名、参数名和取值都合法，不需要 GPU，也不需要真实权重。
+- `tests/`：标准库 `unittest` 测试套件（不联网、不连 Colab），覆盖帧数/画布计算、视频工作流图、LoRA 落盘路径、配置兼容与合并，以及用假 `colab` 跑的 CLI 端到端回归测试。
 
 ## 参考
 
 - 模型卡：[MiniMaxAI/MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)、[MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3)
-- ComfyUI 打包权重：[Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)；ComfyUI 教程：[docs.comfy.org](https://docs.comfy.org/tutorials/image/minimax/minimax-h3-image)
+- 视频提示词指南：[VIDEO_PROMPT_WRITING_GUIDE_base_en.md](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md)
+- ComfyUI 打包权重：[Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)、[Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)、[lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)；ComfyUI 教程：[docs.comfy.org](https://docs.comfy.org/tutorials/image/minimax/minimax-h3-image)
 - diffusers 文档：[MiniMax-H3-Image pipeline](https://huggingface.co/docs/diffusers/main/en/api/pipelines/minimax_h3_image)
 - vLLM-Omni 部署配方（含 H200 实测延迟）：[recipes.vllm.ai](https://recipes.vllm.ai/MiniMaxAI/MiniMax-H3-Image)
 - DiffSynth-Studio 低显存方案：[文档](https://diffsynth-studio-doc.readthedocs.io/en/latest/Model_Details/MiniMax-H3-Image.html)
