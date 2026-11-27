@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -388,17 +391,30 @@ class TestFakeColabCLI(unittest.TestCase):
         self.out_dir = self.root / "out"
         self.state_dir = self.root / "state"
         self.state_dir.mkdir()
+        self.vm_dir = self.root / "vm_content"
+        self.vm_dir.mkdir()
 
         fake_colab = self.bin_dir / "colab"
         fake_colab.write_text(textwrap.dedent(f"""\
             #!/usr/bin/env python3
-            import json, os, pathlib, sys
+            import fcntl, fnmatch, json, os, pathlib, shutil, sys, traceback
 
             state = pathlib.Path({str(self.state_dir)!r})
+            vm_dir = pathlib.Path({str(self.vm_dir)!r})
             args = sys.argv[1:]
-            log = state / "calls.jsonl"
-            with log.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(args) + "\\n")
+            lock_path = state / "state.lock"
+            with lock_path.open("a+", encoding="utf-8") as lk:
+                fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+                with (state / "calls.jsonl").open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(args) + "\\n")
+
+            def _match_pattern(remote, mapping):
+                if remote in mapping:
+                    return mapping[remote]
+                for pat, val in mapping.items():
+                    if remote.endswith(pat) or fnmatch.fnmatch(remote, pat):
+                        return val
+                return None
 
             cmd = args[0] if args else ""
             if cmd == "status":
@@ -406,6 +422,42 @@ class TestFakeColabCLI(unittest.TestCase):
                 print(f"[{{sess}}] fake-vm | A100 80GB | running")
                 sys.exit(0)
             if cmd == "upload":
+                src = pathlib.Path(args[-2])
+                remote = args[-1]
+                if not remote.startswith("/content/"):
+                    print(f"[colab] Upload failed: unsupported path {{remote}}", file=sys.stderr)
+                    sys.exit(1)
+                rel = remote[len("/content/"):]
+                if any(part.startswith(".") for part in pathlib.PurePosixPath(rel).parts):
+                    print(f"[colab] Upload failed: hidden files not allowed: {{remote}}", file=sys.stderr)
+                    sys.exit(1)
+                dst = vm_dir / rel
+                if not dst.parent.is_dir():
+                    print(f"[colab] Upload failed: directory does not exist: {{dst.parent}}", file=sys.stderr)
+                    sys.exit(1)
+                max_bytes = os.environ.get("FAKE_UPLOAD_MAX_BYTES")
+                if max_bytes and src.stat().st_size > int(max_bytes):
+                    print("[colab] Upload failed: 408 Client Error: Request Timeout for url: https://fake.colab/upload", file=sys.stderr)
+                    sys.exit(1)
+                fails = json.loads(os.environ.get("FAKE_UPLOAD_FAILS", "{{}}"))
+                with lock_path.open("a+", encoding="utf-8") as lk:
+                    fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+                    cnt_file = state / "upload_counts.json"
+                    counts = json.loads(cnt_file.read_text(encoding="utf-8")) if cnt_file.exists() else {{}}
+                    n = counts.get(remote, 0) + 1
+                    counts[remote] = n
+                    cnt_file.write_text(json.dumps(counts), encoding="utf-8")
+                limit = _match_pattern(remote, fails)
+                if limit is not None and n <= int(limit):
+                    print("[colab] Upload failed: 408 Client Error: Request Timeout for url: https://fake.colab/upload", file=sys.stderr)
+                    sys.exit(1)
+                shutil.copyfile(src, dst)
+                corrupt = json.loads(os.environ.get("FAKE_UPLOAD_CORRUPT", "[]"))
+                if any(remote == p or remote.endswith(p) or fnmatch.fnmatch(remote, p) for p in corrupt):
+                    buf = bytearray(dst.read_bytes())
+                    if buf:
+                        buf[0] ^= 0xFF
+                        dst.write_bytes(bytes(buf))
                 sys.exit(0)
             if cmd == "download":
                 dst = pathlib.Path(args[-1])
@@ -420,6 +472,15 @@ class TestFakeColabCLI(unittest.TestCase):
                 sys.exit(0)
             if cmd == "exec":
                 code = sys.stdin.read()
+                if "H3_UPLOAD_PARTS" in code:
+                    (state / "last_assemble_exec.py").write_text(code, encoding="utf-8")
+                    mapped = code.replace("/content/", str(vm_dir) + "/")
+                    try:
+                        exec(compile(mapped, "<h3_assemble>", "exec"), {{}})
+                    except Exception:
+                        traceback.print_exc()
+                        sys.exit(1)
+                    sys.exit(0)
                 (state / "last_exec.py").write_text(code, encoding="utf-8")
                 results_json = os.environ.get("FAKE_H3_RESULTS", "[]")
                 for rec in json.loads(results_json):
@@ -434,12 +495,15 @@ class TestFakeColabCLI(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run_h3(self, *args: str, results: list[dict] | None = None, done: dict | None = None) -> subprocess.CompletedProcess:
+    def _run_h3(self, *args: str, results: list[dict] | None = None, done: dict | None = None,
+                extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env["PATH"] = f"{self.bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env["XDG_CONFIG_HOME"] = str(self.xdg_dir)
         env["FAKE_H3_RESULTS"] = json.dumps(results or [])
         env["FAKE_H3_DONE"] = json.dumps(done or {})
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run([sys.executable, str(ROOT / "h3"), *args], text=True, capture_output=True, env=env)
 
     def _calls(self) -> list[list[str]]:
@@ -825,6 +889,322 @@ class TestFakeColabCLI(unittest.TestCase):
 
         # Disk copy on the VM was refreshed to the new module source.
         self.assertEqual((fake_content / "h3_comfy.py").read_text(encoding="utf-8"), new_comfy_src)
+
+    def test_upload_small_file_single_upload_no_assemble(self):
+        small = self.root / "small.png"
+        small_bytes = os.urandom(64 * 1024)
+        small.write_bytes(small_bytes)
+        fake_res = [{
+            "index": 1, "kind": "i2v", "paths": ["/content/outputs/h3_i2v_00001_.mp4"],
+            "prompt": "pan", "width": 1344, "height": 768,
+            "seed": 1, "seconds": 10.0, "frames": 124, "fps": 24, "duration": 5.17,
+            "steps": 20, "turbo": False,
+        }]
+        r = self._run_h3(
+            "video", "pan", "--image", str(small), "--json", "-o", str(self.out_dir),
+            results=fake_res,
+            extra_env={"FAKE_UPLOAD_MAX_BYTES": "1000000", "H3_UPLOAD_RETRY_WAIT": "0"},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self._calls()
+        uploads = [c for c in calls if c[0] == "upload"]
+        execs = [c for c in calls if c[0] == "exec"]
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(len(execs), 1)  # only generate.py, no assemble exec
+        self.assertFalse((self.state_dir / "last_assemble_exec.py").exists())
+        remote_first = self._last_exec_vars()["H3_JOBS"][0]["first_frame"]
+        self.assertEqual(remote_first, uploads[0][-1])
+        self.assertEqual((self.vm_dir / remote_first.removeprefix("/content/")).read_bytes(), small_bytes)
+
+        # Boundary: size == CHUNK must still use direct single upload
+        (self.state_dir / "calls.jsonl").unlink(missing_ok=True)
+        exact = self.root / "exact.png"
+        exact_bytes = os.urandom(4096)
+        exact.write_bytes(exact_bytes)
+        edit_res = [{
+            "index": 1, "kind": "edit", "paths": ["/content/outputs/h3_edit_00001_.png"],
+            "prompt": "edit <Picture 1>", "width": 2048, "height": 2048,
+            "seed": 2, "seconds": 5.0, "enhanced": False,
+        }]
+        r2 = self._run_h3(
+            "edit", "edit <Picture 1>", str(exact), "--json", "-o", str(self.out_dir),
+            results=edit_res,
+            extra_env={"H3_UPLOAD_CHUNK": "4096", "FAKE_UPLOAD_MAX_BYTES": "4096", "H3_UPLOAD_RETRY_WAIT": "0"},
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        calls2 = self._calls()
+        self.assertEqual(len([c for c in calls2 if c[0] == "upload"]), 1)
+        self.assertEqual(len([c for c in calls2 if c[0] == "exec"]), 1)
+        self.assertFalse((self.state_dir / "last_assemble_exec.py").exists())
+
+    def test_upload_5mb_chunked_video_and_edit_e2e(self):
+        big = self.root / "big.png"
+        raw = os.urandom(5_000_000)
+        big.write_bytes(raw)
+        fake_res = [{
+            "index": 1, "kind": "i2v", "paths": ["/content/outputs/h3_i2v_00001_.mp4"],
+            "prompt": "camera pans", "width": 1344, "height": 768,
+            "seed": 7, "seconds": 12.0, "frames": 124, "fps": 24, "duration": 5.17,
+            "steps": 20, "turbo": False,
+        }]
+        r = self._run_h3(
+            "video", "camera pans", "--image", str(big), "--json", "-o", str(self.out_dir),
+            results=fake_res,
+            extra_env={"FAKE_UPLOAD_MAX_BYTES": "1000000", "H3_UPLOAD_RETRY_WAIT": "0"},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        calls = self._calls()
+        uploads = [c for c in calls if c[0] == "upload"]
+        execs = [c for c in calls if c[0] == "exec"]
+        self.assertEqual(len(uploads), 5)
+        self.assertEqual(len(execs), 2)  # 1 assemble + 1 generate
+        self.assertTrue((self.state_dir / "last_assemble_exec.py").exists())
+        part_remotes = sorted(c[-1] for c in uploads)
+        for idx, rp in enumerate(part_remotes):
+            self.assertRegex(rp, rf"^/content/h3up_[0-9a-f]+_{idx:04d}\.part$")
+
+        remote_first = self._last_exec_vars()["H3_JOBS"][0]["first_frame"]
+        self.assertTrue(remote_first.startswith("/content/h3ref_") and remote_first.endswith("_first.png"))
+        assembled = self.vm_dir / remote_first.removeprefix("/content/")
+        self.assertTrue(assembled.is_file())
+        self.assertEqual(assembled.read_bytes(), raw)
+        self.assertEqual(list(self.vm_dir.glob("*.part")), [])
+        self.assertEqual(list(self.vm_dir.glob("*.h3tmp.*")), [])
+        self.assertIn("⬆ 首帧 = big.png（5.0 MB，分 5 块上传）", r.stderr)
+
+        # Also verify `h3 edit` with a non-multiple file size and custom H3_UPLOAD_CHUNK
+        (self.state_dir / "calls.jsonl").unlink(missing_ok=True)
+        ref = self.root / "ref_big.png"
+        ref_raw = os.urandom(1_200_000)
+        ref.write_bytes(ref_raw)
+        edit_res = [{
+            "index": 1, "kind": "edit", "paths": ["/content/outputs/h3_edit_00001_.png"],
+            "prompt": "edit <Picture 1>", "width": 2048, "height": 2048,
+            "seed": 9, "seconds": 8.0, "enhanced": False,
+        }]
+        r2 = self._run_h3(
+            "edit", "edit <Picture 1>", str(ref), "--json", "-o", str(self.out_dir),
+            results=edit_res,
+            extra_env={"H3_UPLOAD_CHUNK": "500000", "FAKE_UPLOAD_MAX_BYTES": "500000", "H3_UPLOAD_RETRY_WAIT": "0"},
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        uploads2 = [c for c in self._calls() if c[0] == "upload"]
+        self.assertEqual(len(uploads2), 3)
+        remote_img = self._last_exec_vars()["H3_JOBS"][0]["images"][0]
+        self.assertEqual((self.vm_dir / remote_img.removeprefix("/content/")).read_bytes(), ref_raw)
+        self.assertEqual(list(self.vm_dir.glob("*.part")), [])
+        self.assertIn("⬆ <Picture 1> = ref_big.png（1.2 MB，分 3 块上传）", r2.stderr)
+
+    def test_upload_chunk_retry_succeeds(self):
+        img = self.root / "retry.png"
+        raw = os.urandom(500_000)
+        img.write_bytes(raw)
+        fake_res = [{
+            "index": 1, "kind": "i2v", "paths": ["/content/outputs/h3_i2v_00001_.mp4"],
+            "prompt": "retry ok", "width": 1344, "height": 768,
+            "seed": 3, "seconds": 9.0, "frames": 124, "fps": 24, "duration": 5.17,
+            "steps": 20, "turbo": False,
+        }]
+        r = self._run_h3(
+            "video", "retry ok", "--image", str(img), "--json", "-o", str(self.out_dir),
+            results=fake_res,
+            extra_env={
+                "H3_UPLOAD_CHUNK": "200000",
+                "FAKE_UPLOAD_MAX_BYTES": "200000",
+                "FAKE_UPLOAD_FAILS": json.dumps({"_0001.part": 1}),
+                "H3_UPLOAD_RETRY_WAIT": "0",
+            },
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        uploads = [c for c in self._calls() if c[0] == "upload"]
+        self.assertEqual(len(uploads), 4)  # 3 parts + 1 retry on _0001.part
+        self.assertEqual(sum(1 for c in uploads if c[-1].endswith("_0001.part")), 2)
+        remote_first = self._last_exec_vars()["H3_JOBS"][0]["first_frame"]
+        self.assertEqual((self.vm_dir / remote_first.removeprefix("/content/")).read_bytes(), raw)
+        self.assertEqual(list(self.vm_dir.glob("*.part")), [])
+
+        # Small file retry: first upload fails, second succeeds, no assemble exec
+        (self.state_dir / "calls.jsonl").unlink(missing_ok=True)
+        (self.state_dir / "upload_counts.json").unlink(missing_ok=True)
+        (self.state_dir / "last_assemble_exec.py").unlink(missing_ok=True)
+        small = self.root / "retry_small.png"
+        small_bytes = os.urandom(1024)
+        small.write_bytes(small_bytes)
+        r2 = self._run_h3(
+            "video", "small retry ok", "--image", str(small), "--json", "-o", str(self.out_dir),
+            results=fake_res,
+            extra_env={"FAKE_UPLOAD_FAILS": json.dumps({"_first.png": 1}), "H3_UPLOAD_RETRY_WAIT": "0"},
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        uploads2 = [c for c in self._calls() if c[0] == "upload"]
+        self.assertEqual(len(uploads2), 2)
+        self.assertFalse((self.state_dir / "last_assemble_exec.py").exists())
+        remote_small = self._last_exec_vars()["H3_JOBS"][0]["first_frame"]
+        self.assertEqual((self.vm_dir / remote_small.removeprefix("/content/")).read_bytes(), small_bytes)
+
+    def test_upload_chunk_fails_after_3_attempts_and_reports_json_error(self):
+        img = self.root / "fail.png"
+        img.write_bytes(os.urandom(500_000))
+        r = self._run_h3(
+            "video", "should fail", "--image", str(img), "--json", "-o", str(self.out_dir),
+            extra_env={
+                "H3_UPLOAD_CHUNK": "200000",
+                "FAKE_UPLOAD_MAX_BYTES": "200000",
+                "FAKE_UPLOAD_FAILS": json.dumps({"_0001.part": 3}),
+                "H3_UPLOAD_RETRY_WAIT": "0",
+            },
+        )
+        self.assertNotEqual(r.returncode, 0)
+        events = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(events), 1, r.stdout)
+        self.assertEqual(events[0]["event"], "error")
+        self.assertIn("408", events[0]["error"])
+        self.assertIn("ffmpeg", events[0]["error"])
+
+        calls = self._calls()
+        uploads = [c for c in calls if c[0] == "upload"]
+        self.assertEqual(sum(1 for c in uploads if c[-1].endswith("_0001.part")), 3)
+        self.assertEqual([c for c in calls if c[0] == "exec"], [])
+
+        # Also verify E2E sha256 mismatch during remote assembly exits non-zero with JSON error and no target file
+        (self.state_dir / "calls.jsonl").unlink(missing_ok=True)
+        (self.state_dir / "upload_counts.json").unlink(missing_ok=True)
+        for f in self.vm_dir.iterdir():
+            f.unlink()
+        r2 = self._run_h3(
+            "video", "corrupt part", "--image", str(img), "--json", "-o", str(self.out_dir),
+            extra_env={
+                "H3_UPLOAD_CHUNK": "200000",
+                "FAKE_UPLOAD_MAX_BYTES": "200000",
+                "FAKE_UPLOAD_CORRUPT": json.dumps(["_0001.part"]),
+                "H3_UPLOAD_RETRY_WAIT": "0",
+            },
+        )
+        self.assertNotEqual(r2.returncode, 0)
+        events2 = [json.loads(line) for line in r2.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(events2), 1, r2.stdout)
+        self.assertEqual(events2[0]["event"], "error")
+        self.assertIn("sha256", events2[0]["error"])
+        self.assertIn("ffmpeg", events2[0]["error"])
+        self.assertEqual(list(self.vm_dir.iterdir()), [])
+
+
+class TestUploadAssemble(unittest.TestCase):
+    """Standalone tests for the remote chunk-assembly code generator."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("h3_cli_upload_test", str(ROOT / "h3"))
+        spec = importlib.util.spec_from_loader("h3_cli_upload_test", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        cls.h3_cli = mod
+
+    def test_assemble_sha256_mismatch_raises_and_leaves_no_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            chunks = [os.urandom(1200), os.urandom(1200), os.urandom(500)]
+            parts = []
+            for i, data in enumerate(chunks):
+                p = root / f"h3up_tok_{i:04d}.part"
+                p.write_bytes(data)
+                parts.append(str(p))
+            target = root / "target.png"
+            total = sum(len(c) for c in chunks)
+            code = self.h3_cli.build_assemble_code(parts, str(target), total, "0" * 64)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(RuntimeError) as ctx:
+                    exec(compile(code, "<assemble>", "exec"), {})  # noqa: S102
+            self.assertIn("sha256", str(ctx.exception))
+            self.assertFalse(target.exists())
+            self.assertEqual(list(root.glob("*.h3tmp.*")), [])
+            self.assertEqual(list(root.glob("*.part")), [])
+            done_lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("H3_DONE ")]
+            self.assertEqual(len(done_lines), 1)
+            self.assertFalse(json.loads(done_lines[0][len("H3_DONE "):])["ok"])
+
+    def test_assemble_size_mismatch_and_happy_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            full = os.urandom(3100)
+            digest = hashlib.sha256(full).hexdigest()
+
+            # Size mismatch leaves no target or temp files
+            p0, p1 = root / "bad_0000.part", root / "bad_0001.part"
+            p0.write_bytes(full[:1500])
+            p1.write_bytes(full[1500:])
+            target_bad = root / "bad.png"
+            code_bad = self.h3_cli.build_assemble_code([str(p0), str(p1)], str(target_bad), len(full) + 1, digest)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    exec(compile(code_bad, "<assemble>", "exec"), {})  # noqa: S102
+            self.assertIn("大小", str(ctx.exception))
+            self.assertFalse(target_bad.exists())
+            self.assertEqual(list(root.glob("*.h3tmp.*")), [])
+            self.assertEqual(list(root.glob("bad_*.part")), [])
+
+            # Happy path writes exact file, cleans parts, and reports H3_DONE
+            q0, q1, q2 = root / "ok_0000.part", root / "ok_0001.part", root / "ok_0002.part"
+            q0.write_bytes(full[:1000])
+            q1.write_bytes(full[1000:2500])
+            q2.write_bytes(full[2500:])
+            target_ok = root / "ok.png"
+            code_ok = self.h3_cli.build_assemble_code([str(q0), str(q1), str(q2)], str(target_ok), len(full), digest)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                exec(compile(code_ok, "<assemble>", "exec"), {})  # noqa: S102
+            self.assertEqual(target_ok.read_bytes(), full)
+            self.assertEqual(list(root.glob("ok_*.part")), [])
+            self.assertEqual(list(root.glob("*.h3tmp.*")), [])
+            done = json.loads(buf.getvalue().strip()[len("H3_DONE "):])
+            self.assertEqual(done, {"ok": True, "path": str(target_ok), "bytes": len(full), "sha256": digest})
+
+
+class TestUploadCancel(unittest.TestCase):
+    """Ctrl-C during a chunked upload must stop the workers instead of retrying in new subprocesses."""
+
+    def test_ctrl_c_cancels_running_parts_without_retry(self):
+        import signal
+        import threading
+        import time
+
+        loader = importlib.machinery.SourceFileLoader("h3_cli_cancel_test", str(ROOT / "h3"))
+        spec = importlib.util.spec_from_loader("h3_cli_cancel_test", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        calls, lock = [], threading.Lock()
+
+        def fake_colab(*args, **kwargs):
+            # Like a `colab upload` killed by the terminal's SIGINT: both running parts get interrupted
+            # (exit 1) while Ctrl-C lands in the main thread, which by then waits for results; any later
+            # call would be a wrongful retry. The delay keeps the signal out of the pool's thread start-up.
+            with lock:
+                calls.append(args)
+                first = len(calls) == 1
+            if first:
+                threading.Timer(0.1, os.kill, (os.getpid(), signal.SIGINT)).start()  # a real signal wakes blocked waits
+            time.sleep(0.3)
+            return subprocess.CompletedProcess(args, 1, "", "interrupted")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big = pathlib.Path(tmp) / "big.png"
+            big.write_bytes(os.urandom(5000))
+            with mock.patch.object(mod, "colab", fake_colab), \
+                    mock.patch.object(mod, "UPLOAD_CHUNK", 1000), \
+                    mock.patch.object(mod, "UPLOAD_RETRY_WAIT", 0.5), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                t0 = time.monotonic()
+                with self.assertRaises(SystemExit) as cm:
+                    mod.upload_file("h3", big, "/content/h3ref_x_first.png", label="首帧")
+                elapsed = time.monotonic() - t0
+        self.assertEqual(cm.exception.code, 130)
+        self.assertLessEqual(len(calls), mod.UPLOAD_WORKERS, f"retried after Ctrl-C: {len(calls)} upload calls")
+        self.assertLess(elapsed, 1.5)
 
 
 if __name__ == "__main__":

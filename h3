@@ -41,7 +41,8 @@
     - 视频：需要 `h3 up --models video`（或 `--models both`）；提示词写结构化英文长描述（例如
       `integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: ...`），
       不支持 negative prompt；先用 `--turbo`（8 步）试提示词，定稿关 `--turbo`（20 步）。
-      A100 上 5 秒 768p 一条约 5～6 分钟（20 步，约 1 CU）、--turbo 约 2.3 分钟；首帧 / 参考图要先缩小到 1 MB 以内，大文件 colab upload 会超时；视频命令超时至少给 60 分钟，或放到后台运行；
+      A100 上 5 秒 768p 一条约 5～6 分钟（20 步，约 1 CU）、--turbo 约 2.3 分钟；超过 1 MB 的首帧 / 参考图会自动按 1 MB 分块上传并在 VM 上拼接校验
+      （整文件一次 colab upload 实测 3 MB 要 219 秒、8 MB 会 408 超时；分块后实测 8 MB 约 2.5 分钟、30 MB 约 5 分钟，所以大原图最好先缩小，例如转成 1344×768 的 JPEG）；视频命令超时至少给 60 分钟，或放到后台运行；
       一次开机里把全部视频任务做完再 h3 down
     - up 约 11 分钟；GPU 都没空时会每 30 秒重试，最多再等 10 分钟（--wait），等待期间不扣 CU，
       等不到就以非 0 退出、不开机。16MP 每张可能要几分钟：生图命令超时至少给 30 分钟，视频至少 60 分钟，或放后台运行
@@ -57,10 +58,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -233,6 +236,172 @@ def remote_exec(name: str, code: str, on_result=None, retryable: bool = False) -
 def build_code(script: str, **variables) -> str:
     head = "".join(f"{k} = {v!r}\n" for k, v in variables.items())
     return head + (REMOTE / script).read_text(encoding="utf-8")
+
+
+# ------------------------------------------------------------------ chunked upload
+
+# `colab upload` sends the whole file base64-encoded in a single PUT request, which timed out (HTTP 408)
+# on >3 MB images (measured 2026-11-27: 1 MB 2.3s, 3 MB 219s, 8.2 MB 408 twice). Files above UPLOAD_CHUNK
+# are split into <=UPLOAD_CHUNK parts under /content (contents API won't mkdir and rejects dotfiles), uploaded
+# concurrently with retries, and stitched + sha256-verified on the VM in one `remote_exec` call.
+UPLOAD_CHUNK = max(1, int(os.environ.get("H3_UPLOAD_CHUNK", 1_000_000)))
+UPLOAD_ATTEMPTS = 3
+UPLOAD_WORKERS = 2
+UPLOAD_RETRY_WAIT = float(os.environ.get("H3_UPLOAD_RETRY_WAIT", 3))
+_UPLOAD_SHRINK_HINT = (
+    "可以先缩小图片再上传（例如转成 1344×768 的 JPEG）："
+    "ffmpeg -i in.png -vf scale=1344:768 -q:v 2 small.jpg"
+)
+
+
+def build_assemble_code(parts: list[str], target: str, expected_size: int, expected_sha256: str) -> str:
+    """Build self-contained Python run via `colab exec` to stitch, verify, and clean up uploaded parts."""
+    return (
+        f"H3_UPLOAD_PARTS = {list(parts)!r}\n"
+        f"H3_UPLOAD_TARGET = {target!r}\n"
+        f"H3_UPLOAD_SIZE = {int(expected_size)!r}\n"
+        f"H3_UPLOAD_SHA256 = {expected_sha256!r}\n"
+        "def _h3_assemble(parts, target, expected_size, expected_sha256):\n"
+        "    import hashlib, json, os, uuid\n"
+        "    tmp = f'{target}.h3tmp.{uuid.uuid4().hex[:8]}'\n"
+        "    h = hashlib.sha256()\n"
+        "    total = 0\n"
+        "    ok = False\n"
+        "    try:\n"
+        "        try:\n"
+        "            parent = os.path.dirname(target)\n"
+        "            if parent:\n"
+        "                os.makedirs(parent, exist_ok=True)\n"
+        "            with open(tmp, 'wb') as out:\n"
+        "                for p in parts:\n"
+        "                    with open(p, 'rb') as inp:\n"
+        "                        while True:\n"
+        "                            buf = inp.read(1024 * 1024)\n"
+        "                            if not buf:\n"
+        "                                break\n"
+        "                            out.write(buf)\n"
+        "                            h.update(buf)\n"
+        "                            total += len(buf)\n"
+        "            digest = h.hexdigest()\n"
+        "            if total != expected_size:\n"
+        "                raise RuntimeError(f'上传文件大小不一致：期望 {expected_size} 字节，实际 {total} 字节')\n"
+        "            if digest != expected_sha256:\n"
+        "                raise RuntimeError(f'上传文件 sha256 不一致：期望 {expected_sha256}，实际 {digest}')\n"
+        "            os.replace(tmp, target)\n"
+        "            ok = True\n"
+        "        finally:\n"
+        "            if not ok and os.path.exists(tmp):\n"
+        "                try:\n"
+        "                    os.unlink(tmp)\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "            for p in parts:\n"
+        "                try:\n"
+        "                    os.unlink(p)\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "    except Exception as err:\n"
+        "        print('H3_DONE ' + json.dumps({'ok': False, 'error': str(err)}, ensure_ascii=False), flush=True)\n"
+        "        raise\n"
+        "    print('H3_DONE ' + json.dumps({'ok': True, 'path': target, 'bytes': total, 'sha256': digest},"
+        " ensure_ascii=False), flush=True)\n"
+        "\n"
+        "_h3_assemble(H3_UPLOAD_PARTS, H3_UPLOAD_TARGET, H3_UPLOAD_SIZE, H3_UPLOAD_SHA256)\n"
+    )
+
+
+def _upload_with_retry(session: str, local: str | os.PathLike, remote: str,
+                       cancel: threading.Event | None = None) -> tuple[bool, str | None]:
+    """Upload one file via `colab upload` with linear backoff.
+
+    Returns (True, None) on success, (False, None) if cancelled, or (False, error_text) after retries fail.
+    """
+    last_out = ""
+    for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        if cancel and cancel.is_set():
+            return False, None
+        r = colab("upload", "-s", session, str(local), remote, capture=True, check=False)
+        if r.returncode == 0:
+            return True, None
+        last_out = (r.stdout + r.stderr).strip() or f"退出码 {r.returncode}"
+        if attempt < UPLOAD_ATTEMPTS and UPLOAD_RETRY_WAIT > 0:
+            if cancel:
+                if cancel.wait(UPLOAD_RETRY_WAIT * attempt):
+                    return False, None
+            else:
+                time.sleep(UPLOAD_RETRY_WAIT * attempt)
+    return False, last_out
+
+
+def upload_file(session: str, local: str | os.PathLike, remote: str, *, label: str | None = None):
+    """Upload a local file to the VM, automatically chunking and verifying files larger than UPLOAD_CHUNK."""
+    path = pathlib.Path(local)
+    size = path.stat().st_size
+    prefix = f"{label} = " if label else ""
+
+    if size <= UPLOAD_CHUNK:
+        ok, err = _upload_with_retry(session, path, remote)
+        if not ok:
+            die(f"上传 {path.name} 失败（已重试 {UPLOAD_ATTEMPTS} 次）：{err}\n{_UPLOAD_SHRINK_HINT}")
+        print(f"  ⬆ {prefix}{path.name}")
+        return
+
+    n_parts = (size + UPLOAD_CHUNK - 1) // UPLOAD_CHUNK
+    print(f"  ⬆ {prefix}{path.name}（{size / 1e6:.1f} MB，分 {n_parts} 块上传）")
+    token = secrets.token_hex(6)
+    with tempfile.TemporaryDirectory(prefix="h3up_") as tmp_dir:
+        h = hashlib.sha256()
+        part_pairs: list[tuple[str, str]] = []
+        total = 0
+        with open(path, "rb") as src:
+            idx = 0
+            while True:
+                data = src.read(UPLOAD_CHUNK)
+                if not data:
+                    break
+                h.update(data)
+                total += len(data)
+                part_name = f"h3up_{token}_{idx:04d}.part"
+                local_part = os.path.join(tmp_dir, part_name)
+                remote_part = f"/content/{part_name}"
+                with open(local_part, "wb") as dst:
+                    dst.write(data)
+                part_pairs.append((local_part, remote_part))
+                idx += 1
+        digest = h.hexdigest()
+
+        cancel = threading.Event()
+
+        def _upload_part(item: tuple[int, str, str]) -> tuple[int, bool, str | None]:
+            part_idx, lp, rp = item
+            ok, err = _upload_with_retry(session, lp, rp, cancel=cancel)
+            if not ok and err is not None:
+                cancel.set()
+            return part_idx, ok, err
+
+        try:
+            with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
+                # cancel must be set inside the `with`: leaving it waits for the running workers, and on Ctrl-C
+                # their interrupted `colab upload` would otherwise be retried in fresh subprocesses.
+                try:
+                    outcomes = list(pool.map(_upload_part, [(i, lp, rp) for i, (lp, rp) in enumerate(part_pairs)]))
+                except BaseException:
+                    cancel.set()
+                    raise
+        except KeyboardInterrupt:
+            die(f"已中断上传。VM 还开着、还在扣 CU：不用了就 `{PROG} down`。", 130)
+
+    if any(not ok for _, ok, _ in outcomes):
+        failed = [(i, err) for i, ok, err in outcomes if not ok and err is not None]
+        part_idx, err = failed[0] if failed else (0, "上传被中断")
+        die(f"上传 {path.name} 第 {part_idx + 1}/{len(part_pairs)} 块失败（已重试 {UPLOAD_ATTEMPTS} 次）：{err}\n"
+            f"{_UPLOAD_SHRINK_HINT}")
+
+    code = build_assemble_code([rp for _, rp in part_pairs], remote, total, digest)
+    _, done = remote_exec(session, code)
+    if not done.get("ok") or done.get("bytes") != total or done.get("sha256") != digest:
+        err = done.get("error") or f"校验结果异常：{done}"
+        die(f"远端拼接 {path.name} 失败：{err}\n{_UPLOAD_SHRINK_HINT}")
 
 
 # ------------------------------------------------------------------ GPU allocation
@@ -610,9 +779,8 @@ def cmd_edit(a):
         if not p.is_file():
             die(f"找不到图片 {img}")
         remote = f"/content/h3ref_{stamp}_{i:02d}{p.suffix.lower()}"  # /content exists; contents API won't mkdir
-        colab("upload", "-s", a.session, str(p), remote, capture=True)
+        upload_file(a.session, p, remote, label=f"<Picture {i}>")
         remote_paths.append(remote)
-        print(f"  ⬆ <Picture {i}> = {p.name}")
     jobs = [{"kind": "edit", "prompt": a.prompt, "images": remote_paths, "megapixels": a.mp,
              "seed": None if a.seed is None else a.seed + j, "enhance": a.enhance} for j in range(a.n)]
     _run_jobs(a, jobs, "edit")
@@ -640,12 +808,10 @@ def cmd_video(a):
     remote_first = remote_last = None
     if first_path:
         remote_first = f"/content/h3ref_{stamp}_first{first_path.suffix.lower()}"
-        colab("upload", "-s", a.session, str(first_path), remote_first, capture=True)
-        print(f"  ⬆ 首帧 = {first_path.name}")
+        upload_file(a.session, first_path, remote_first, label="首帧")
     if last_path:
         remote_last = f"/content/h3ref_{stamp}_last{last_path.suffix.lower()}"
-        colab("upload", "-s", a.session, str(last_path), remote_last, capture=True)
-        print(f"  ⬆ 尾帧 = {last_path.name}")
+        upload_file(a.session, last_path, remote_last, label="尾帧")
 
     kind = "i2v" if (remote_first or remote_last) else "t2v"
     jobs = []
