@@ -8,10 +8,12 @@ import importlib.util
 import io
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import types
 import unittest
 from unittest import mock
@@ -103,8 +105,11 @@ class FakeColab:
 class TestQueue(unittest.TestCase):
     def up(self, account: FakeColab, *args: str) -> tuple[bool, str]:
         """Run `h3 up ARGS` against the fake account -> (got a GPU, everything printed)."""
-        mod, out = _load_h3(), Output()
-        clock = types.SimpleNamespace(sleep=account.sleep, monotonic=lambda: account.now)
+        config = tempfile.TemporaryDirectory()
+        self.addCleanup(config.cleanup)
+        with mock.patch.dict(os.environ, XDG_CONFIG_HOME=config.name):
+            mod, out = _load_h3(), Output()
+        clock = types.SimpleNamespace(sleep=account.sleep, monotonic=lambda: account.now, strftime=time.strftime)
         with mock.patch.object(mod, "colab", account), mock.patch.object(mod, "time", clock), \
                 mock.patch.object(mod, "remote_exec", lambda *a, **k: ([], {})), \
                 mock.patch.object(sys, "argv", ["h3", "up", *args]), \
@@ -199,7 +204,7 @@ class TestHiddenPrompt(unittest.TestCase):
                 print("[colab] No active sessions.")
             """), encoding="utf-8")
             fake.chmod(0o755)
-            env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}"}
+            env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}", "XDG_CONFIG_HOME": tmp}
             p = subprocess.Popen([sys.executable, str(ROOT / "h3"), "up", "--wait", "0"], env=env, text=True,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
@@ -207,6 +212,70 @@ class TestHiddenPrompt(unittest.TestCase):
             finally:
                 p.kill()
                 p.communicate()
+
+
+class TestOneUpPerSession(unittest.TestCase):
+    """Real `h3 up` processes against a fake `colab` whose `new` hangs until the test lets go, like a busy Colab."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.asked = self.root / "asked"  # one line per GPU request: the session it was for
+        self.asked.touch()
+        fake = self.root / "colab"
+        fake.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import pathlib, sys, time
+            root = pathlib.Path({str(self.root)!r})
+            if sys.argv[1] == "new":
+                with open(root / "asked", "a") as f:
+                    f.write(sys.argv[3] + "\\n")
+                deadline = time.monotonic() + 10
+                while not (root / "let-go").exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                sys.exit("[colab] Allocation refused (precondition failed).")
+            print("[colab] No active sessions.")
+        """), encoding="utf-8")
+        fake.chmod(0o755)
+        self.addCleanup((self.root / "let-go").touch)
+
+    def start(self, session: str) -> subprocess.Popen:
+        env = {**os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}", "XDG_CONFIG_HOME": str(self.root)}
+        p = subprocess.Popen([sys.executable, str(ROOT / "h3"), "-s", session, "up", "--gpu", "A100", "--wait", "0"],
+                             env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        return p
+
+    def wait_asked(self, *sessions: str):
+        deadline = time.monotonic() + 8
+        while (asked := self.asked.read_text().split()) != list(sessions):
+            self.assertLess(time.monotonic(), deadline, f"GPU requests: {asked}, expected {sessions}")
+            time.sleep(0.02)
+
+    def test_second_up_is_turned_away_without_asking_for_a_gpu(self):
+        first = self.start("h3")
+        self.wait_asked("h3")
+        second = self.start("h3")
+        out, _ = second.communicate(timeout=8)
+        self.assertEqual(second.returncode, 75, out)
+        self.assertIn(str(first.pid), out)
+        self.assertEqual(self.asked.read_text().split(), ["h3"])
+
+    def test_other_session_names_queue_side_by_side(self):
+        self.start("h3")
+        self.wait_asked("h3")
+        self.start("a/b")
+        self.wait_asked("h3", "a/b")
+
+    def test_killed_up_does_not_block_the_next_one(self):
+        first = self.start("h3")
+        self.wait_asked("h3")
+        first.send_signal(signal.SIGKILL)  # its `colab new` child lives on
+        first.wait()
+        self.start("h3")
+        self.wait_asked("h3", "h3")
 
 
 if __name__ == "__main__":
