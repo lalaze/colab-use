@@ -6,7 +6,7 @@
 uv tool install google-colab-cli      # 一次性：安装官方 Colab CLI
 colab usage                           # 一次性：浏览器授权 Google 账号，顺便看 CU 余额
 
-./h3 up                               # 开 A100 80GB（没空就换 G4、自动重试）→ 装 ComfyUI → 下载 ~49GB 生图权重 → 启动（约 10 分钟）
+./h3 up                               # 开 A100 80GB（没空就排队，最多等 90 分钟）→ 装 ComfyUI → 下载 ~49GB 生图权重 → 启动（拿到 GPU 后约 10 分钟）
 ./h3 up --models both                 # 同时下载生图 + 视频权重（~76GB，共用文本编码器）；只做视频用 --models video（~54GB）
 ./h3 gen "A detailed English prompt ..." -n 2         # 文生图，PNG 下载到 ./outputs/
 ./h3 gen -f prompts.txt --mp 4                        # 批量，用 4MP 先试提示词
@@ -55,8 +55,8 @@ Comfy-Org 打包的权重为什么这么小：
 | 运行时 | 显存 | 约 CU/小时 | 说明 |
 |---|---|---|---|
 | A100 80GB（High-RAM） | 80 GB | ~8.9（2026-11 实测） | **首选**。int8 权重（约 46 GiB）可以全部留在显存里 |
-| G4 RTX PRO 6000 | 96 GB | ~9 | 仅 Pro+。Blackwell 架构，比 A100 快；bf16 DiT 也放得下 |
-| H100 | 80 GB | 5～18（社区实测差异大） | 仅 Pro+。最快，先在资源面板确认费率 |
+| G4 RTX PRO 6000 | 96 GB | ~9 | 仅 Pro+，我们的账号没有权限（申请返回 400）。Blackwell 架构，比 A100 快；bf16 DiT 也放得下 |
+| H100 | 80 GB | 5～18（社区实测差异大） | 仅 Pro+，我们的账号没有权限（申请返回 400）。最快，先在资源面板确认费率 |
 | A100 40GB | 40 GB | ~5.3 | 能跑，但文本编码器要在显存和内存之间来回换，较慢 |
 | L4 / T4 | 24 / 16 GB | — | 不推荐（T4 不支持 bf16） |
 
@@ -89,7 +89,7 @@ CU 费率除标注实测的以外都来自社区测量。Google 不公布费率�
 
 | 命令 | 作用 |
 |---|---|
-| `./h3 up [--models image\|video\|both] [--gpu A100,G4,H100] [--wait 10m] [--dit int8\|bf16] [--enhancer]` | 开机、装 ComfyUI、下载权重、启动服务。`--models` 默认 `image`（~49 GB），`video`（~54 GB），`both`（~76 GB）；在同一台 VM 上先后装不同套装会自动合并保留。开机时按 `--gpu` 的顺序申请（默认 `A100,G4`，都加 `--high-mem`），都没空就每 30 秒再试一轮，最多等 `--wait`（默认 10 分钟，`0` 表示只试一轮）。账号没权限的 GPU 会自动跳过 |
+| `./h3 up [--models image\|video\|both] [--gpu A100,G4] [--wait 90m] [--dit int8\|bf16] [--enhancer]` | 开机、装 ComfyUI、下载权重、启动服务。`--models` 默认 `image`（~49 GB），`video`（~54 GB），`both`（~76 GB）；在同一台 VM 上先后装不同套装会自动合并保留。开机时按 `--gpu` 的顺序申请（默认 `A100,G4`，都加 `--high-mem`），都没空就一直排队，最多等 `--wait`（默认 90 分钟，`0` 表示只试一轮）。排队时网络中断会先确认没有多开 VM，再接着排。账号没权限的 GPU 会自动跳过：我们的账号没有 G4 和 H100 的权限，实际只排 A100 |
 | `./h3 gen "prompt" [-n 2] [--aspect 16:9] [--mp 16] [--seed 42] [--enhance] [--down]` | 文生图。`-f prompts.txt` 为批量模式，每行一条，`#` 开头的行忽略 |
 | `./h3 edit "prompt" a.png [b.png ...]` | 图像编辑或多图参考（最多 16 张），提示词里用 `<Picture 1>`、`<Picture 2>`… 指代 |
 | `./h3 video "prompt" [--image FIRST] [--last LAST] [--seconds 5] [--aspect 16:9] [--res 768] [--steps N] [--turbo] [-n 1] [--down]` | 文生视频 / 首尾帧图生视频（MP4，24 fps + 32 kHz 立体声）。`-f prompts.txt` 批量模式。需先 `up --models video` 或 `both` |
@@ -191,8 +191,9 @@ ComfyUI 作为后台进程跑在 VM 上，`remote/h3_comfy.py` 通过 `127.0.0.1
 |---|---|
 | 授权时报 `Scope has changed from ... to ...` | 授权页上没有勾选全部权限。重新运行 `colab usage`，在授权页勾选“全选”再继续 |
 | 授权成功了，但下一条命令又要重新登录；之前出现过 `Could not save the OAuth token to the OS keyring` | macOS 钥匙串不可写（常见于 SSH 登录的终端）。先运行 `security unlock-keychain ~/Library/Keychains/login.keychain-db`，再重新授权 |
-| `./h3 up` 报「都没有空闲」 | 这几种 GPU 一直返回 `Service Unavailable`（503）。付费也不保证能拿到卡，2026 年 6 月起 A100、H100、G4 经常紧张，官方说是算力不够（[colabtools#6014](https://github.com/googlecolab/colabtools/issues/6014)）。等待期间没有开机，不扣 CU。可以过一会儿再试，加大 `--wait`（如 `--wait 30m`），或者多加几种 GPU（如 `--gpu A100,G4,H100`） |
-| `./h3 up` 说账号下多了一台「没有本地记录的 VM」 | 申请 GPU 的请求超时了，但服务器还是分配了 VM。这台 VM 在计费，`h3 down` 和 `colab stop` 都关不掉。打开 Colab 网页，在「运行时 → 管理会话」里终止它，再重新 `./h3 up` |
+| `./h3 up` 报「没有拿到 A100」 | 申请 GPU 一直返回 `Service Unavailable`（503）。付费也不保证能拿到卡，2026 年 6 月起 A100、H100、G4 经常紧张，官方说是算力不够（[colabtools#6014](https://github.com/googlecolab/colabtools/issues/6014)）。等待期间没有开机，不扣 CU。2026-11-17 到 12-22 申请了 293 次 A100，只成功 7 次，其中 3 次连续排了 46～61 分钟才拿到，所以默认等 90 分钟。可以过一会儿再试，或者加大 `--wait`（如 `--wait 3h`）。我们的账号没有 G4 和 H100 的权限，加上也没用 |
+| `./h3 up` 报「Colab 登录失效了」 | 登录令牌约 1 小时过期，排队时会自动刷新，刷新时断网会接着排。报这一条说明授权真的失效了，或者读不到钥匙串。在终端运行 `colab usage` 重新登录，用 `colab sessions` 确认没有 `[?]` 开头的 VM，再运行 `./h3 up` |
+| `./h3 up` 说账号下多了一台「没有本地记录的 VM」 | 申请 GPU 的请求超时或断线了，但服务器还是分配了 VM。这台 VM 在计费，`h3 down` 和 `colab stop` 都关不掉。打开 Colab 网页，在「运行时 → 管理会话」里终止它，再重新 `./h3 up` |
 | 输出里出现 `RuntimeError: Connection was lost.`，之后很久没有动静 | `colab exec` 和 VM 内核的连接断了，它不会自己退出，VM 却一直在计费。h3 会盯着：colab 报告断开后 60 秒内没有新输出，或者 15 分钟完全没有输出，就停止等待。`up` 会在同一台 VM 上重新运行安装（最多 3 次，已完成的步骤跳过）；`gen` / `edit` / `video` 直接报错退出，不会自动重试，以免重复生成，VM 仍开着，可以重跑命令或者 `./h3 down` |
 | 下载权重很慢 | 看 `up` 日志里的 `hf_xet：` 一行：显示“未启用”说明退回了普通 HTTP |
 | 在 Claude Code 等沙箱里运行 `colab` 时卡在授权或请求超时 | 沙箱拦截了 `oauth2.googleapis.com` 等域名。在沙箱外运行 |
@@ -222,7 +223,7 @@ Colab 不能选择机房。实测分配到过美国（us-east4）和新加坡，
 - `remote/generate.py`：在 VM 上执行的生成任务（生图/改图/视频），执行期间定期打印心跳防止连接误判超时；每完成一条输出一行 `H3_RESULT`，本机据此下载；开了云盘备份时先把结果传到云盘。
 - `remote/h3_comfy.py`：只用标准库的 ComfyUI API 客户端，负责拼生图与视频工作流、提交任务、轮询结果、上传参考图、解析与合并配置；`DriveBackup` 负责用 rclone 备份到云盘。
 - `tools/validate_graphs.py`：用本地（CPU）ComfyUI 的校验逻辑检查全部生图与视频工作流，确认节点名、参数名和取值都合法，不需要 GPU，也不需要真实权重。
-- `tests/`：标准库 `unittest` 测试套件（不联网、不连 Colab），覆盖帧数/画布计算、视频工作流图、LoRA 落盘路径、配置兼容与合并，以及用假 `colab` 跑的 CLI 端到端回归测试。
+- `tests/`：标准库 `unittest` 测试套件（不联网、不连 Colab），覆盖帧数/画布计算、视频工作流图、LoRA 落盘路径、配置兼容与合并，用假 `colab` 跑的 CLI 端到端回归测试，以及 GPU 排队逻辑（`test_h3_queue.py`，用假时钟，不用真的等）。
 
 ## 参考
 

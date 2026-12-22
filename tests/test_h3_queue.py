@@ -24,8 +24,13 @@ SSL_DROP = f"requests.exceptions.SSLError: {_POOL} (Caused by SSLError(SSLEOFErr
 PROXY_DOWN = f"requests.exceptions.ProxyError: {_POOL} (Caused by ProxyError('Unable to connect to proxy'))\n"
 LOGIN_PROMPT = "To authorize colab-cli, visit this URL in any browser:\nEnter the authorization code: \nAborted.\n"
 BUSY = "colab_cli.client.ColabRequestError: Failed to issue request POST https://colab/tun/m/assign: Service Unavailable\n"
+GATEWAY_TIMEOUT = BUSY.replace("Service Unavailable", "Gateway Timeout")
+REFRESH_LOG = "2026-12-22 04:50:24,053 - colab_cli.auth - WARNING - Failed to refresh token: "
+REFRESH_OFFLINE = REFRESH_LOG + "HTTPSConnectionPool(host='oauth2.googleapis.com', port=443): Max retries exceeded\n"
+REFRESH_REFUSED = REFRESH_LOG + "('invalid_grant: Bad Request', {'error': 'invalid_grant'})\n"
+# The request timed out, then the CLI's own lookup of it failed too.
 LOST_THEN_BUSY = ("requests.exceptions.ReadTimeout: HTTPSConnectionPool: Read timed out.\n\n"
-                  "During handling of the above exception, another exception occurred:\n\n" + BUSY)
+                  "During handling of the above exception, another exception occurred:\n\n" + BUSY.replace("POST", "GET"))
 REFUSED = "[colab] Allocation refused (precondition failed).\n"
 NOT_ENTITLED = "[colab] Backend rejected accelerator 'G4'.\n"
 
@@ -48,11 +53,13 @@ class FakeColab:
     """The Colab account as h3 sees it. `answers` are the A100 results in order: (error output, seconds) or "ok";
     the last one repeats. G4 is never allowed, like on the real account."""
 
-    def __init__(self, answers, sessions_down_until: float = 0, orphan_at: float | None = None):
+    def __init__(self, answers, sessions_down_until: float = 0, orphan_at: float | None = None,
+                 login_broken: tuple[float, float, str] = (0, 0, "")):
         self.now = 0.0
         self.answers = list(answers)
         self.sessions_down_until = sessions_down_until
         self.orphan_at = orphan_at
+        self.login_broken = login_broken  # from, until, what the CLI logs about it
         self.a100: list[tuple[float, float]] = []  # (start, end) of every A100 request
         self.g4 = 0
         self.vm_checks: list[float] = []  # when the account's VM list was read successfully
@@ -60,12 +67,19 @@ class FakeColab:
     def sleep(self, seconds):
         self.now += seconds
 
-    def __call__(self, cmd, *args, **_):
+    def __call__(self, *args, **_):
+        logs = args[0] == "--logtostderr"
+        cmd, *args = args[1:] if logs else args
+
         def done(rc=0, out="", err=""):
             return subprocess.CompletedProcess([cmd, *args], rc, out, err)
 
         if cmd == "status":
             return done(out="[colab] No active sessions.\n")
+        since, until, reason = self.login_broken
+        if cmd in ("new", "sessions") and since <= self.now < until:
+            self.now += 1
+            return done(1, err=(reason if logs else "") + LOGIN_PROMPT)
         if cmd == "sessions":
             if self.now < self.sessions_down_until:
                 return done(1, err=PROXY_DOWN)
@@ -111,7 +125,8 @@ class TestQueue(unittest.TestCase):
                 self.assertEqual(len(account.a100), 3)
 
     def test_lost_request_is_checked_after_colab_must_have_answered_it(self):
-        for name, error in (("ssl", SSL_DROP), ("timeout hidden behind a 503", LOST_THEN_BUSY)):
+        for name, error in (("ssl", SSL_DROP), ("timeout hidden behind a 503", LOST_THEN_BUSY),
+                            ("gateway timeout", GATEWAY_TIMEOUT)):
             with self.subTest(name):
                 account = FakeColab([(error, 1), "ok"])
                 self.assertTrue(self.up(account)[0])
@@ -155,17 +170,21 @@ class TestQueue(unittest.TestCase):
         self.assertFalse(self.up(account, "--wait", "10m")[0])
         self.assertLessEqual(len(account.a100), 10 * 60 / 30 + 1)
 
-    def test_failed_token_refresh_is_retried(self):
-        account = FakeColab([(BUSY, HELD), (LOGIN_PROMPT, 1), (LOGIN_PROMPT, 1), "ok"])
+    def test_token_refresh_failing_through_an_outage_is_waited_out(self):
+        account = FakeColab([(BUSY, HELD), "ok"], login_broken=(60, 660, REFRESH_OFFLINE))
         ok, out = self.up(account)
         self.assertTrue(ok, out)
+        self.assertGreaterEqual(account.a100[1][0], 660)
 
-    def test_expired_login_stops_early_and_says_how_to_log_in(self):
-        account = FakeColab([(LOGIN_PROMPT, 1)])
-        ok, out = self.up(account)
-        self.assertFalse(ok)
-        self.assertLess(account.now, 10 * 60)
-        self.assertIn("colab usage", out)
+    def test_refused_login_stops_early_and_says_how_to_log_in(self):
+        for name, first in (("while asking for a GPU", (BUSY, HELD)), ("while checking a lost request", (SSL_DROP, 1))):
+            with self.subTest(name):
+                account = FakeColab([first, "ok"], login_broken=(2, float("inf"), REFRESH_REFUSED))
+                ok, out = self.up(account)
+                self.assertFalse(ok)
+                self.assertLess(account.now, 5 * 60)
+                self.assertIn("colab usage", out)
+                self.assertIn("colab sessions", out)
 
 
 class TestHiddenPrompt(unittest.TestCase):
@@ -175,7 +194,7 @@ class TestHiddenPrompt(unittest.TestCase):
             fake.write_text(textwrap.dedent(f"""\
                 #!{sys.executable}
                 import sys
-                if sys.argv[1] == "new":
+                if "new" in sys.argv:
                     input("Enter the authorization code: ")
                 print("[colab] No active sessions.")
             """), encoding="utf-8")

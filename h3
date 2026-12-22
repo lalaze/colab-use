@@ -3,7 +3,7 @@
 
 基于谷歌官方 Colab CLI（`colab`，安装：uv tool install google-colab-cli）。
 
-    ./h3 up                         开一台 A100 80GB（没空就换 G4，自动重试），装 ComfyUI，下载生图权重，启动服务
+    ./h3 up                         开一台 A100 80GB（没空就排队，最多等 90 分钟），装 ComfyUI，下载生图权重，启动服务
     ./h3 up --models video          只下视频权重（~54GB）；--models both 图像和视频都下（~76GB）
     ./h3 gen "a prompt" -n 2        文生图，结果下载到 ./outputs
     ./h3 gen -f prompts.txt         批量（每行一条提示词，# 开头的行忽略）
@@ -44,8 +44,10 @@
       A100 上 5 秒 768p 一条约 5～6 分钟（20 步，约 1 CU）、--turbo 约 2.3 分钟；超过 1 MB 的首帧 / 参考图会自动按 1 MB 分块上传并在 VM 上拼接校验
       （整文件一次 colab upload 实测 3 MB 要 219 秒、8 MB 会 408 超时；分块后实测 8 MB 约 2.5 分钟、30 MB 约 5 分钟，所以大原图最好先缩小，例如转成 1344×768 的 JPEG）；视频命令超时至少给 60 分钟，或放到后台运行；
       一次开机里把全部视频任务做完再 h3 down
-    - up 约 11 分钟；GPU 都没空时会每 30 秒重试，最多再等 10 分钟（--wait），等待期间不扣 CU，
-      等不到就以非 0 退出、不开机。16MP 每张可能要几分钟：生图命令超时至少给 30 分钟，视频至少 60 分钟，或放后台运行
+    - up 约 11 分钟；GPU 没空时会一直排队，最多再等 90 分钟（--wait），等待期间不扣 CU，网络中断也会接着排，
+      等不到就以非 0 退出、不开机。所以 up 的命令超时至少给 2 小时，或放后台运行；不想等这么久就加 --wait 10m。
+      --gpu 不用加 H100：我们的账号没有 G4 和 H100 的权限（实测都被拒），实际只排 A100
+    - 16MP 每张可能要几分钟：生图命令超时至少给 30 分钟，视频至少 60 分钟，或放后台运行
     - 默认所有调用共用一个会话（名字叫 h3，即同一台 VM），只能由一个调用方负责 down；
       需要隔离就用 h3 -s 名字 ...（每个会话单独开一台 VM，分别计费）
     - 和 VM 的连接偶尔会断（Connection was lost）：up 会在同一台 VM 上自动重装（最多 3 次）；gen / edit / video 会报错退出，
@@ -121,7 +123,9 @@ def colab_bin() -> str:
 
 
 def colab(*args: str, capture: bool = False, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
-    r = subprocess.run([colab_bin(), *args], text=True, capture_output=capture, env=env)
+    # With captured output nobody can see a login prompt, so make it fail instead of waiting for an answer.
+    r = subprocess.run([colab_bin(), *args], text=True, capture_output=capture, env=env,
+                       stdin=subprocess.DEVNULL if capture else None)
     if check and r.returncode != 0:
         if capture:
             sys.stderr.write(r.stdout + r.stderr)
@@ -406,11 +410,17 @@ def upload_file(session: str, local: str | os.PathLike, remote: str, *, label: s
 
 # ------------------------------------------------------------------ GPU allocation
 
-POLL_SECONDS = 30
+# With no GPU free, Colab holds each request for about 30 s before it answers 503 (all 286 of them, 2026-11/12),
+# so rounds pace themselves. Only a round that is refused faster (412, 429) is stretched to this.
+ROUND_SECONDS = 30
+# A request whose connection dropped can still be given a VM until Colab is done with it (31.4 s at most so far).
+SETTLE_SECONDS = 45
 # We do the waiting ourselves so we can rotate GPUs. One CLI-level retry is kept on purpose: before
 # retrying, the CLI checks whether a timed-out request assigned a VM anyway, which prevents orphan VMs.
 NEW_ENV = {"COLAB_CLI_ASSIGN_RETRIES": "1", "COLAB_CLI_RETRY_BACKOFF": "5"}
-BUSY_REASONS = ("Service Unavailable", "Bad Gateway", "Gateway Timeout", "Too Many Requests")
+BUSY_REASONS = ("Service Unavailable", "Too Many Requests")
+LOST_REASONS = ("Bad Gateway", "Gateway Timeout", "Request Timeout")  # Colab may still have acted on the request
+LOGIN_PROMPT = "Enter the authorization code"  # what the CLI falls back to when it has no usable access token
 
 
 def _gpu_list(s: str) -> list[str]:
@@ -434,59 +444,75 @@ def _duration(s: str) -> float:
 def _classify_new_failure(out: str) -> tuple[str, str]:
     """Why `colab new` failed (output read with a standard traceback, see _allocate):
     busy = no free GPU right now (retry), denied = the account can't use this GPU,
-    uncertain = timeout or network error (a VM may have been assigned anyway), fatal = anything else."""
+    uncertain = timeout or network error (a VM may have been assigned anyway),
+    login = the access token could not be refreshed (no GPU was requested), fatal = anything else."""
     flat = " ".join(out.split())
+    if LOGIN_PROMPT in flat:
+        return "login", "登录凭证刷新失败"
     if "Backend rejected accelerator" in flat:  # HTTP 400
         return "denied", "账号没有这种 GPU 的权限或配额"
     if "Allocation refused" in flat:  # HTTP 412
         return "busy", "412：临时限额，或者开着的会话太多"
+    # Before the HTTP status: a lost request can be chained with the 503 of the lookup that followed it.
+    if re.search(r"^[\w.]*(SSLError|ProxyError|ConnectionError|ConnectTimeout|ReadTimeout|ChunkedEncodingError"
+                 r"|TransportError)\b", out, re.M):
+        return "uncertain", "请求超时或网络中断"
     m = re.search(r"ColabRequestError: Failed to issue request \S+ \S+: (.+)", out)
     if m:
         reason = m.group(1).strip()
-        return ("busy" if reason in BUSY_REASONS else "fatal"), reason
-    if re.search(r"ReadTimeout|Read timed out|ConnectTimeout|ConnectionError|Connection aborted|RemoteDisconnected", out):
-        return "uncertain", "请求超时或网络中断"
+        return ("busy" if reason in BUSY_REASONS else "uncertain" if reason in LOST_REASONS else "fatal"), reason
     return "fatal", (out.strip().splitlines() or ["（没有输出）"])[-1]
 
 
 def _backend_assignments() -> dict[str, str] | None:
-    """endpoint -> local session name ('?' = no local record) for every VM on the account; None if unknown."""
-    r = colab("sessions", capture=True, check=False)
+    """endpoint -> local session name ('?' = no local record) for every VM on the account; None if unknown.
+    Ends here when the login itself is gone, which no amount of waiting fixes."""
+    r = colab("--logtostderr", "sessions", capture=True, check=False)
     if r.returncode != 0:
+        refresh = re.search(r"Failed to refresh token: (.*)", r.stderr)
+        offline = refresh and not re.search(r"invalid_|unauthorized_client|deleted_client", refresh[1])
+        if LOGIN_PROMPT in r.stdout + r.stderr and not offline:
+            die(f"Colab 登录失效了（授权过期，或者读不到钥匙串），没法接着排。\n在终端运行 `colab usage` 重新登录，"
+                f"再用 `colab sessions` 看一眼：[?] 开头的是没有本地记录、但在计费的 VM。没有的话重新运行 `{PROG} up`。")
         return None
     return {m.group(2): m.group(1) for m in re.finditer(r"^\[(.+?)\] (\S+) \|", r.stdout, re.M)}
 
 
-def _check_no_orphan(before: dict[str, str]):
-    """After a timed-out `colab new`: stop if the account gained a VM that no local session owns (it bills)."""
-    for _ in range(3):
-        now = _backend_assignments()
-        if now is not None:
-            break
-        time.sleep(5)
-    else:
-        die("申请 GPU 的请求超时了，而且查不到账号下有哪些 VM（网络问题？）。为了不重复开机，先停在这里。\n"
-            "用 `colab sessions` 确认：[?] 开头的是没有本地记录、但在计费的 VM。")
+def _check_no_orphan(before: dict[str, str], deadline: float):
+    """After a lost `colab new` request: stop if the account gained a VM that no local session owns (it bills).
+    While the network is down this can't be known, so keep asking (at least 3 times) until `deadline`."""
+    time.sleep(SETTLE_SECONDS)
+    tries = 1
+    while (now := _backend_assignments()) is None:
+        if tries >= 3 and time.monotonic() >= deadline:
+            die("申请 GPU 的请求中断了，而且一直查不到账号下有哪些 VM（网络问题？）。为了不重复开机，先停在这里。\n"
+                "用 `colab sessions` 确认：[?] 开头的是没有本地记录、但在计费的 VM。")
+        print(f"  网络还没恢复，查不到有没有多开 VM，{ROUND_SECONDS} 秒后再查")
+        time.sleep(ROUND_SECONDS)
+        tries += 1
     orphans = [ep for ep, name in now.items() if name == "?" and ep not in before]
     if orphans:
-        die(f"申请 GPU 的请求超时了，但账号下多了 {len(orphans)} 台没有本地记录的 VM（{', '.join(orphans)}），"
+        die(f"申请 GPU 的请求中断了，但账号下多了 {len(orphans)} 台没有本地记录的 VM（{', '.join(orphans)}），"
             f"它在计费，h3 和 colab 命令都关不掉它。\n请打开 https://colab.research.google.com ，"
             f"在「运行时 → 管理会话」里终止它，然后再运行 `{PROG} up`。")
 
 
 def _allocate(a) -> str:
-    """`colab new` with the first free GPU in a.gpu; poll every POLL_SECONDS until a.wait runs out."""
+    """`colab new` with the first free GPU in a.gpu; ask again and again until a.wait runs out."""
     gpus = list(a.gpu)
     wait_txt = ("只试一轮" if a.wait <= 0 else f"最多等 {a.wait:g} 秒" if a.wait < 60
                 else f"最多等 {a.wait / 60:.3g} 分钟")
-    print(f"申请 GPU：{' → '.join(gpus)}（都没空就每 {POLL_SECONDS} 秒再试一轮，{wait_txt}；分配到 VM 之前不扣 CU）")
+    print(f"申请 GPU：{' → '.join(gpus)}（没空就接着排，{wait_txt}；分配到 VM 之前不扣 CU）")
     # A standard traceback keeps the CLI's error on one line (rich's pretty one wraps it mid-word).
     env = {**NEW_ENV, **os.environ, "_TYPER_STANDARD_TRACEBACK": "1"}
     before = _backend_assignments() or {}
-    t0, rounds = time.monotonic(), 0
+    t0 = time.monotonic()
+    deadline = t0 + a.wait
+    rounds = 0
     try:
         while True:
             rounds += 1
+            round_start = time.monotonic()
             for gpu in list(gpus):
                 args = ["new", "-s", a.session, "--gpu", gpu] + ([] if a.no_high_mem else ["--high-mem"])
                 r = colab(*args, capture=True, check=False, env=env)
@@ -498,23 +524,27 @@ def _allocate(a) -> str:
                 if kind == "fatal":
                     sys.stderr.write(r.stdout + r.stderr)
                     die(f"`colab {' '.join(args)}` 失败：{why}")
+                if kind == "login":
+                    _backend_assignments()  # ends here if the login is gone; otherwise it was the network
+                    print(f"  {why}（网络问题），稍后重试")
+                    break
                 if kind == "denied":
                     gpus.remove(gpu)
-                    print(f"  {gpu}：{why}，之后不再试")
+                    print(f"  {gpu}：{why}，之后不再试" + (f"，只排 {'/'.join(gpus)}" if gpus else ""))
                     continue
                 if kind == "uncertain":
-                    _check_no_orphan(before)
-                    print(f"  {gpu}：{why}（已确认没有多开 VM），稍后重试")
+                    print(f"  {gpu}：{why}，{SETTLE_SECONDS} 秒后确认有没有多开 VM")
+                    _check_no_orphan(before, deadline)
+                    print("  没有发现多开的 VM，接着排")
                     continue
                 print(f"  {gpu}：暂时没有空闲（{why}）")
             if not gpus:
                 die(f"账号不能用 {'/'.join(a.gpu)}（没有权限或配额）。换一种 GPU，例如 --gpu A100。")
-            left = a.wait - (time.monotonic() - t0)
-            if left <= 0:
-                die(f"试了 {rounds} 轮（{(time.monotonic() - t0) / 60:.1f} 分钟），{'/'.join(gpus)} 都没有空闲。"
-                    f"没有开机，没有扣 CU。\n过一会儿再试，或者加大 --wait（如 --wait 30m），"
-                    f"或者多加几种 GPU（如 --gpu A100,G4,H100）。")
-            time.sleep(min(POLL_SECONDS, left))
+            now = time.monotonic()
+            if now >= deadline:
+                die(f"试了 {rounds} 轮（{(now - t0) / 60:.1f} 分钟），没有拿到 {'/'.join(gpus)}。"
+                    f"没有开机，没有扣 CU。\n过一会儿再试，或者加大 --wait（如 --wait 3h）。")
+            time.sleep(max(0, min(round_start + ROUND_SECONDS, deadline) - now))
             print(f"  第 {rounds + 1} 轮（已等 {(time.monotonic() - t0) / 60:.1f} 分钟）")
     except KeyboardInterrupt:
         die(f"已中断。万一中断时刚好分配到了 VM：`colab sessions` 查看，[{a.session}] 用 `{PROG} down` 关，"
@@ -605,7 +635,7 @@ def cmd_up(a):
     else:
         slow = [g for g in a.gpu if g in ("T4", "L4")]
         if slow:
-            print(f"⚠️  {'/'.join(slow)} 跑 MiniMax-H3 很慢甚至跑不动，建议 --gpu A100,G4 / H100。")
+            print(f"⚠️  {'/'.join(slow)} 跑 MiniMax-H3 很慢甚至跑不动，建议 --gpu A100。")
         _allocate(a)
         print(colab("status", "-s", a.session, capture=True, check=False).stdout.strip())
     cfg = {"models": a.models, "dit": a.dit, "enhancer": a.enhancer, "comfy_version": a.comfy_version,
@@ -965,9 +995,9 @@ def main():
     p = sub.add_parser("up", help="开机 + 安装 + 下载权重 + 启动 ComfyUI（可重复执行）")
     p.add_argument("--gpu", default="A100,G4", type=_gpu_list, metavar="GPU[,GPU...]",
                    help=f"按顺序尝试的 GPU，逗号隔开，可选 {', '.join(GPUS)}。默认 A100,G4：A100 没空就试 G4"
-                        "（G4 仅 Pro+，账号没权限会自动跳过）。A100 配 --high-mem 一般是 80GB")
-    p.add_argument("--wait", default="10m", type=_duration, metavar="时长",
-                   help=f"GPU 都没空时最多等多久，每 {POLL_SECONDS} 秒重试一轮（如 90s、15m、1h），默认 10m；0 表示只试一轮")
+                        "（G4、H100 仅 Pro+，没权限会自动跳过；我们的账号两种都被拒，实际只排 A100）。A100 配 --high-mem 一般是 80GB")
+    p.add_argument("--wait", default="90m", type=_duration, metavar="时长",
+                   help="GPU 都没空时最多排队多久（如 90s、15m、2h），默认 90m；0 表示只试一轮")
     p.add_argument("--no-high-mem", action="store_true", help="不申请高内存机型（不推荐）")
     p.add_argument("--models", default="image", choices=["image", "video", "both"],
                    help="下载哪套权重：image（默认，生图 ~49GB）/ video（视频 ~54GB）/ both（两套都下 ~76GB，共用文本编码器）")
