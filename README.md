@@ -89,7 +89,7 @@ CU 费率除标注实测的以外都来自社区测量。Google 不公布费率�
 
 | 命令 | 作用 |
 |---|---|
-| `./h3 up [--models image\|video\|both] [--gpu A100,G4] [--wait 90m] [--dit int8\|bf16] [--enhancer]` | 开机、装 ComfyUI、下载权重、启动服务。`--models` 默认 `image`（~49 GB），`video`（~54 GB），`both`（~76 GB）；在同一台 VM 上先后装不同套装会自动合并保留。开机时按 `--gpu` 的顺序申请（默认 `A100,G4`，都加 `--high-mem`），都没空就一直排队，最多等 `--wait`（默认 90 分钟，`0` 表示只试一轮）。排队时网络中断会先确认没有多开 VM，再接着排。账号没权限的 GPU 会自动跳过：我们的账号没有 G4 和 H100 的权限，实际只排 A100 |
+| `./h3 up [--models image\|video\|both] [--gpu A100,G4] [--wait 90m] [--dit int8\|bf16] [--enhancer]` | 开机、装 ComfyUI、下载权重、启动服务。`--models` 默认 `image`（~49 GB），`video`（~54 GB），`both`（~76 GB）；在同一台 VM 上先后装不同套装会自动合并保留。开机时按 `--gpu` 的顺序申请（默认 `A100,G4`，都加 `--high-mem`），都没空就一直排队，最多等 `--wait`（默认 90 分钟，`0` 表示只试一轮）。排队时网络中断会先确认没有多开 VM，再接着排。同一个会话名同时只能有一个 `up`，后来的会直接退出（退出码 75）。账号没权限的 GPU 会自动跳过：我们的账号没有 G4 和 H100 的权限，实际只排 A100 |
 | `./h3 gen "prompt" [-n 2] [--aspect 16:9] [--mp 16] [--seed 42] [--enhance] [--down]` | 文生图。`-f prompts.txt` 为批量模式，每行一条，`#` 开头的行忽略 |
 | `./h3 edit "prompt" a.png [b.png ...]` | 图像编辑或多图参考（最多 16 张），提示词里用 `<Picture 1>`、`<Picture 2>`… 指代 |
 | `./h3 video "prompt" [--image FIRST] [--last LAST] [--seconds 5] [--aspect 16:9] [--res 768] [--steps N] [--turbo] [-n 1] [--down]` | 文生视频 / 首尾帧图生视频（MP4，24 fps + 32 kHz 立体声）。`-f prompts.txt` 批量模式。需先 `up --models video` 或 `both` |
@@ -161,11 +161,11 @@ brew install rclone       # 一次性（Linux 见 https://rclone.org/install/）
 
 ### 给 agent / 脚本调用
 
-任何 agent（Claude、Codex、Cursor 等）和脚本都可以调用，前提是能执行命令行并能访问 Google。完整规则和 JSON 格式写在 `h3 --help` 里，会随工具一起更新。推荐用下面的一次性写法，无论成功失败最后都会关机：
+任何 agent（Claude、Codex、Cursor 等）和脚本都可以调用，前提是能执行命令行并能访问 Google。完整规则和 JSON 格式写在 `h3 --help` 里，会随工具一起更新。推荐用下面的一次性写法，无论成功失败最后都会关机。只有 `up` 的退出码是 75 时不关：那说明已经有别的进程在用同一个会话名排队或安装，VM 是它的：
 
 ```bash
-h3 up; h3 gen "detailed English prompt" --mp 4 -o DIR --json; s=$?; h3 down; exit $s
-h3 up --models video; h3 video "integrated_multimodal_description: ..." -o DIR --json; s=$?; h3 down; exit $s
+h3 up || { s=$?; [ $s = 75 ] || h3 down; exit $s; }; h3 gen "detailed English prompt" --mp 4 -o DIR --json; s=$?; h3 down; exit $s
+h3 up --models video || { s=$?; [ $s = 75 ] || h3 down; exit $s; }; h3 video "integrated_multimodal_description: ..." -o DIR --json; s=$?; h3 down; exit $s
 ```
 
 加 `--json` 后，stdout 只输出 JSON Lines：生图每张一行 `{"event": "image", "ok": true, "path": "...", ...}`，视频每条一行 `{"event": "video", "ok": true, "path": "...", "frames": 124, "fps": 24, ...}`（开了云盘备份时还有 `"backup": "h3-outputs/..."`），最后一行是 `{"event": "done", ...}`。如果还没开始生成就失败了（例如没有会话或参数错误），输出的是 `{"event": "error", ...}`。退出码非 0 表示至少有一张/一条失败，下载失败也算。
@@ -191,6 +191,7 @@ ComfyUI 作为后台进程跑在 VM 上，`remote/h3_comfy.py` 通过 `127.0.0.1
 |---|---|
 | 授权时报 `Scope has changed from ... to ...` | 授权页上没有勾选全部权限。重新运行 `colab usage`，在授权页勾选“全选”再继续 |
 | 授权成功了，但下一条命令又要重新登录；之前出现过 `Could not save the OAuth token to the OS keyring` | macOS 钥匙串不可写（常见于 SSH 登录的终端）。先运行 `security unlock-keychain ~/Library/Keychains/login.keychain-db`，再重新授权 |
+| `./h3 up` 报「已经有人在排」（退出码 75） | 另一个终端或 agent 正在用同一个会话名运行 `h3 up`，提示里有它的进程号和开始时间。等它用完再来，这时不要 `./h3 down`，会关掉它的 VM。确实要同时开两台就换会话名：`./h3 -s 名字 up`，两台分别计费。那个进程退出或被杀后锁会自动释放，不用手动清理 |
 | `./h3 up` 报「没有拿到 A100」 | 申请 GPU 一直返回 `Service Unavailable`（503）。付费也不保证能拿到卡，2026 年 6 月起 A100、H100、G4 经常紧张，官方说是算力不够（[colabtools#6014](https://github.com/googlecolab/colabtools/issues/6014)）。等待期间没有开机，不扣 CU。2026-11-17 到 12-22 申请了 293 次 A100，只成功 7 次，其中 3 次连续排了 46～61 分钟才拿到，所以默认等 90 分钟。可以过一会儿再试，或者加大 `--wait`（如 `--wait 3h`）。我们的账号没有 G4 和 H100 的权限，加上也没用 |
 | `./h3 up` 报「Colab 登录失效了」 | 登录令牌约 1 小时过期，排队时会自动刷新，刷新时断网会接着排。报这一条说明授权真的失效了，或者读不到钥匙串。在终端运行 `colab usage` 重新登录，用 `colab sessions` 确认没有 `[?]` 开头的 VM，再运行 `./h3 up` |
 | `./h3 up` 说账号下多了一台「没有本地记录的 VM」 | 申请 GPU 的请求超时或断线了，但服务器还是分配了 VM。这台 VM 在计费，`h3 down` 和 `colab stop` 都关不掉。打开 Colab 网页，在「运行时 → 管理会话」里终止它，再重新 `./h3 up` |
